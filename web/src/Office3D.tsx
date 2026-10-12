@@ -5,6 +5,7 @@ import { useOfficeScene, type BoardRect, type TagAnchor } from "./office3d/useOf
 import type { BoardData, Mood, Occupant } from "./scene3d/office";
 import { contextRatio } from "./logic/format";
 import { contextLevel } from "./logic/context";
+import { DAILY_BUDGET } from "./budget";
 import { daylightAt, hourOf } from "./logic/daylight";
 import { layoutLabels, overlapRatio, rectOf, type LabelBox } from "./logic/labelLayout";
 import { nextIdleSince, shouldLounge } from "./logic/lounge";
@@ -260,6 +261,7 @@ export default function Office3D({ agents, theme, onSelect, selectedId, summary,
         cacheRead: u.cacheReadTokens ?? 0,
         cacheCreation: u.cacheCreationTokens ?? 0,
         costUsd: u.costUsd ?? 0,
+        budgetUsd: DAILY_BUDGET ?? undefined,
       };
     } else {
       data = { state: summaryFailed ? "error" : "loading" };

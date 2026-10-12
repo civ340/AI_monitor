@@ -4,6 +4,7 @@ import { contextRatio, fmtDuration, fmtTokens, fmtUsd, projectName } from "../we
 import { axisTicks, buildTimelines } from "../web/src/logic/timeline";
 import { alertFor, alertsForChange, contextAlertFor, titleWithCount, waitingCount } from "../web/src/logic/notify";
 import { contextLevel, contextWarning } from "../web/src/logic/context";
+import { budgetLevel, dailyBudget, localDateKey, parseBudgetAlert, shouldAlertBudget } from "../web/src/logic/budget";
 import { bubbleText } from "../web/src/agentStyle";
 import { cwdKey, layoutDesks } from "../web/src/logic/deskLayout";
 import { daylightAt, lerpColor, phaseOf } from "../web/src/logic/daylight";
@@ -320,5 +321,49 @@ describe("context 轉換通知", () => {
     expect(alertsForChange(prev, store([at(85)], 1))).toEqual([]);
     expect(alertsForChange(store([at(50)], 0, false), next)).toEqual([]);
     expect(alertsForChange(next, store([at(88)]))).toEqual([]);
+  });
+});
+
+describe("每日預算", () => {
+  it("config 解析：缺漏或不合法＝關閉", () => {
+    expect(dailyBudget({ budget: { dailyUsd: 20 } })).toBe(20);
+    expect(dailyBudget({})).toBeNull();
+    expect(dailyBudget(null)).toBeNull();
+    expect(dailyBudget({ budget: { dailyUsd: 0 } })).toBeNull();
+    expect(dailyBudget({ budget: { dailyUsd: -5 } })).toBeNull();
+    expect(dailyBudget({ budget: { dailyUsd: "20" } })).toBeNull();
+    expect(dailyBudget({ budget: { dailyUsd: NaN } })).toBeNull();
+  });
+  it("等級：80% 橘、100% 紅", () => {
+    expect(budgetLevel(15.9, 20)).toBe("ok");
+    expect(budgetLevel(16, 20)).toBe("warn");
+    expect(budgetLevel(19.99, 20)).toBe("warn");
+    expect(budgetLevel(20, 20)).toBe("over");
+    expect(budgetLevel(100, null)).toBe("ok");
+    expect(budgetLevel(undefined, 20)).toBe("ok");
+  });
+  it("一天最多通知一次（含載入時已超標）", () => {
+    expect(shouldAlertBudget(25, 20, null, "2026-10-12")).toBe(true);
+    expect(shouldAlertBudget(25, 20, { date: "2026-10-12", cost: 21 }, "2026-10-12")).toBe(false);
+    expect(shouldAlertBudget(30, 20, { date: "2026-10-12", cost: 21 }, "2026-10-12")).toBe(false);
+    expect(shouldAlertBudget(19, 20, null, "2026-10-12")).toBe(false);
+    expect(shouldAlertBudget(25, null, null, "2026-10-12")).toBe(false);
+  });
+  it("跨午夜：沒有新花費不重發，成本有變才發", () => {
+    const last = { date: "2026-10-11", cost: 25 };
+    expect(shouldAlertBudget(25, 20, last, "2026-10-12")).toBe(false);
+    expect(shouldAlertBudget(25.5, 20, last, "2026-10-12")).toBe(true);
+    // 昨天的大 session 走了、今天新的超標：數字比上次低也要發
+    expect(shouldAlertBudget(15, 10, { date: "2026-10-11", cost: 60 }, "2026-10-12")).toBe(true);
+  });
+  it("parseBudgetAlert：JSON、舊版純日期、壞值", () => {
+    expect(parseBudgetAlert('{"date":"2026-10-12","cost":25}')).toEqual({ date: "2026-10-12", cost: 25 });
+    expect(parseBudgetAlert("2026-10-11")).toEqual({ date: "2026-10-11", cost: 0 });
+    expect(parseBudgetAlert(null)).toBeNull();
+    expect(parseBudgetAlert("garbage")).toBeNull();
+    expect(parseBudgetAlert('{"date":1}')).toBeNull();
+  });
+  it("本地日期 key", () => {
+    expect(localDateKey(new Date(2026, 0, 5, 23, 59))).toBe("2026-01-05");
   });
 });

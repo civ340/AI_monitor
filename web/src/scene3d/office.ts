@@ -3,6 +3,7 @@ import { type ScenePalette } from "./palette";
 import { type Character, type CharacterMats } from "./characters";
 import { layoutDesks } from "../logic/deskLayout";
 import { fmtTokens, fmtUsd, projectName } from "../logic/format";
+import { budgetLevel } from "../logic/budget";
 
 /**
  * 程序化生成的低多邊形辦公室 —— 刻意不用外部 .glb：
@@ -46,6 +47,8 @@ export type BoardData =
       cacheRead: number;
       cacheCreation: number;
       costUsd: number;
+      /** 每日預算（美元）；undefined＝沒設，不顯示也不變色 */
+      budgetUsd?: number;
     };
 
 /** 角色工廠。房間只負責擺位置，不管你給的是低多邊形還是動漫角色 */
@@ -1060,13 +1063,20 @@ function buildBoard(): { group: THREE.Group; draw: (d: BoardData) => void; dispo
       ctx.font = `600 34px ${UI_FONT}`;
       ctx.fillText("tokens", 56 + w, 220);
 
-      ctx.fillStyle = "#2f9c8a";
+      const lvl = budgetLevel(d.costUsd, d.budgetUsd ?? null);
+      ctx.fillStyle = lvl === "over" ? "#d8453a" : lvl === "warn" ? "#f08a24" : "#2f9c8a";
       ctx.font = `700 64px ${UI_FONT}`;
       ctx.fillText(fmtUsd(d.costUsd), 40, 304);
-      const costW = ctx.measureText(fmtUsd(d.costUsd)).width;
+      let costEnd = 40 + ctx.measureText(fmtUsd(d.costUsd)).width;
+      if (d.budgetUsd !== undefined) {
+        const suffix = ` / $${Number.isInteger(d.budgetUsd) ? d.budgetUsd : d.budgetUsd.toFixed(2)}`;
+        ctx.font = `600 36px ${UI_FONT}`;
+        ctx.fillText(suffix, costEnd, 304);
+        costEnd += ctx.measureText(suffix).width;
+      }
       ctx.fillStyle = "#8a756a";
       ctx.font = `600 28px ${UI_FONT}`;
-      ctx.fillText("估算成本", 56 + costW, 302);
+      ctx.fillText("估算成本", costEnd + 16, 302);
 
       const rows: [string, number, string][] = [
         ["輸入", d.input, "#ff8a6b"],

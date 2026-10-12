@@ -264,4 +264,21 @@ a browser trigger local program execution, the endpoint is deliberately narrow
 `config.json` sets each agent's display name, colors, and fallback bubble phrases. Bubbles
 prefer the agent's real current task and fall back to these phrases only when none is available.
 
+### Daily budget
+
+```json
+"budget": { "dailyUsd": 20 }
+```
+
+Optional. When `budget.dailyUsd` is a positive number, the usage whiteboard shows `$cost / $20`,
+turns orange at 80% and red at 100%, and a desktop notification (plus chime) fires once per day when
+the budget is crossed (chime follows the sound toggle, desktop notification follows the notify toggle).
+On a later day it fires again only if the cost differs from the last alert, so a carried-over
+figure with no new spending stays quiet (the figure can also drop as sessions leave, so a lower
+value still counts as new). Missing or invalid values turn the feature off.
+
+Known limitation: the "today" usage sums the cumulative usage of the sessions currently in the store,
+so a session that started before today still contributes its earlier usage. Treat it as an approximate
+threshold, not an exact daily bill.
+
 Agents whose context window passes 80% / 95% get a warning bubble and a one-time notification.

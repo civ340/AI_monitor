@@ -21,9 +21,9 @@ export default function App() {
   const [theme, setTheme] = useState<string>("day");
   const [openId, setOpenId] = useState<string | null>(null);
   const [showTimeline, setShowTimeline] = useState(false);
-  const alerts = useAlerts(agents);
   // 今日摘要常駐輪詢：白板每天都要看，時間軸抽屜也吃同一份
   const summary = usePolled<TodaySummary>(() => "/api/summary/today", 30_000);
+  const alerts = useAlerts(agents, summary.data?.usage?.costUsd);
 
   useEffect(() => connectAgentStream(), []);
   useEffect(() => {

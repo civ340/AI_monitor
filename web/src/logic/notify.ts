@@ -1,7 +1,7 @@
 import type { AgentState } from "@shared/types";
 import { contextLevel } from "./context";
 
-export type AlertKind = "permission" | "input" | "context";
+export type AlertKind = "permission" | "input" | "context" | "budget";
 
 /**
  * 這次狀態變化要不要通知，要的話是哪一種。只在「轉換進入」waiting 時觸發一次：
