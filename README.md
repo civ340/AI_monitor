@@ -263,3 +263,5 @@ a browser trigger local program execution, the endpoint is deliberately narrow
 
 `config.json` sets each agent's display name, colors, and fallback bubble phrases. Bubbles
 prefer the agent's real current task and fall back to these phrases only when none is available.
+
+Agents whose context window passes 80% / 95% get a warning bubble and a one-time notification.

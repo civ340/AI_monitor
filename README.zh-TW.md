@@ -245,3 +245,5 @@ npm start            # 只跑 server，開 http://127.0.0.1:4321
 
 `config.json` 調各 agent 的顯示名、配色與 fallback 對話台詞。泡泡優先顯示 agent 真實的
 當前工作，沒有時才用這裡的台詞墊檔。
+
+agent 的 context 視窗用量超過 80%／95% 時，會顯示警告泡泡並通知一次。

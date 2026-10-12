@@ -462,6 +462,21 @@ h1 {
   border-color: #ffc83d;
   background: color-mix(in srgb, #ffc83d 20%, var(--card));
 }
+/* context 快滿／快爆：只在 normal 心情時上色，不蓋掉等待、出錯、卡住 */
+.tag[data-mood="normal"][data-context="high"] {
+  border-color: #f08a24;
+  background: color-mix(in srgb, #f08a24 16%, var(--card));
+}
+.tag[data-mood="normal"][data-context="full"] {
+  border-color: #d8453a;
+  background: color-mix(in srgb, #d8453a 18%, var(--card));
+}
+.tag[data-mood="normal"][data-context="high"] .dot {
+  background: #f08a24;
+}
+.tag[data-mood="normal"][data-context="full"] .dot {
+  background: #d8453a;
+}
 .tag[data-mood="permission"] .dot {
   background: #ff5a3c;
 }

@@ -2,7 +2,9 @@ import { describe, it, expect } from "vitest";
 import type { AgentState, HistoryEvent } from "@shared/types";
 import { contextRatio, fmtDuration, fmtTokens, fmtUsd, projectName } from "../web/src/logic/format";
 import { axisTicks, buildTimelines } from "../web/src/logic/timeline";
-import { alertFor, titleWithCount, waitingCount } from "../web/src/logic/notify";
+import { alertFor, alertsForChange, contextAlertFor, titleWithCount, waitingCount } from "../web/src/logic/notify";
+import { contextLevel, contextWarning } from "../web/src/logic/context";
+import { bubbleText } from "../web/src/agentStyle";
 import { cwdKey, layoutDesks } from "../web/src/logic/deskLayout";
 import { daylightAt, lerpColor, phaseOf } from "../web/src/logic/daylight";
 import { nextIdleSince, shouldLounge } from "../web/src/logic/lounge";
@@ -254,5 +256,69 @@ describe("名牌避開白板", () => {
     expect(out[0]!.y).toBeLessThanOrEqual(100 - 3);
     const out2 = layoutLabels([it("b", false)], 600, 400, [wall]);
     expect(out2[0]!.y).toBe(180);
+  });
+});
+
+describe("context 警示等級", () => {
+  const withCtx = (tokens: number | undefined, limit: number | undefined, p: Partial<AgentState> = {}) =>
+    agent({ usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, contextTokens: tokens, contextLimit: limit }, ...p });
+  it("門檻與邊界", () => {
+    expect(contextLevel(withCtx(790, 1000))).toBe("ok");
+    expect(contextLevel(withCtx(800, 1000))).toBe("high");
+    expect(contextLevel(withCtx(949, 1000))).toBe("high");
+    expect(contextLevel(withCtx(950, 1000))).toBe("full");
+    expect(contextLevel(withCtx(2000, 1000))).toBe("full");
+  });
+  it("缺資料一律 ok，offline 也 ok", () => {
+    expect(contextLevel(agent({}))).toBe("ok");
+    expect(contextLevel(withCtx(900, undefined))).toBe("ok");
+    expect(contextLevel(withCtx(undefined, 1000))).toBe("ok");
+    expect(contextLevel(withCtx(900, 0))).toBe("ok");
+    expect(contextLevel(withCtx(990, 1000, { state: "offline" }))).toBe("ok");
+  });
+  it("警示文字", () => {
+    expect(contextWarning(withCtx(850, 1000))).toBe("context 快滿了（85%）");
+    expect(contextWarning(withCtx(970, 1000))).toBe("context 要爆了（97%）");
+    expect(contextWarning(withCtx(100, 1000))).toBeNull();
+  });
+  it("泡泡：卡住優先，其次 context，再來才是 detail", () => {
+    const a = withCtx(850, 1000, { detail: "改檔案" });
+    expect(bubbleText(a, 0)).toBe("context 快滿了（85%）");
+    expect(bubbleText({ ...a, stalled: true }, 0)).toBe("好像卡住了…");
+    expect(bubbleText(withCtx(100, 1000, { detail: "改檔案" }), 0)).toBe("改檔案");
+  });
+});
+
+describe("context 轉換通知", () => {
+  const at = (pct: number, p: Partial<AgentState> = {}) =>
+    agent({ usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, contextTokens: pct * 10, contextLimit: 1000 }, ...p });
+  const store = (agents: AgentState[], silentSync = 0, hydrated = true) => ({
+    hydrated,
+    silentSync,
+    agents: Object.fromEntries(agents.map((a) => [a.id, a])),
+  });
+  it("ok→high、high→full、ok→full 各通知一次", () => {
+    expect(contextAlertFor(at(50), at(80))).toBe(true);
+    expect(contextAlertFor(at(80), at(95))).toBe(true);
+    expect(contextAlertFor(at(50), at(97))).toBe(true);
+  });
+  it("同級、下降、全新出現、offline 都不通知", () => {
+    expect(contextAlertFor(at(82), at(90))).toBe(false);
+    expect(contextAlertFor(at(96), at(97))).toBe(false);
+    expect(contextAlertFor(at(96), at(50))).toBe(false);
+    expect(contextAlertFor(undefined, at(96))).toBe(false);
+    expect(contextAlertFor(at(50), at(96, { state: "offline" }))).toBe(false);
+  });
+  it("offline→working 即使已在 85% 也不通知", () => {
+    expect(contextAlertFor(at(85, { state: "offline" }), at(85, { state: "working" }))).toBe(false);
+    expect(contextAlertFor(at(50, { state: "offline" }), at(85, { state: "working" }))).toBe(false);
+  });
+  it("alertsForChange：轉換才出，silentSync／未 hydrated 不出，重複快照不再出", () => {
+    const prev = store([at(50)]);
+    const next = store([at(85)]);
+    expect(alertsForChange(prev, next).map((x) => x.kind)).toEqual(["context"]);
+    expect(alertsForChange(prev, store([at(85)], 1))).toEqual([]);
+    expect(alertsForChange(store([at(50)], 0, false), next)).toEqual([]);
+    expect(alertsForChange(next, store([at(88)]))).toEqual([]);
   });
 });

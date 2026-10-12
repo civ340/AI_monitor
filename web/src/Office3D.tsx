@@ -4,6 +4,7 @@ import { bubbleText, cssVars, displayName, subtitleOf, styleFor } from "./agentS
 import { useOfficeScene, type BoardRect, type TagAnchor } from "./office3d/useOfficeScene";
 import type { BoardData, Mood, Occupant } from "./scene3d/office";
 import { contextRatio } from "./logic/format";
+import { contextLevel } from "./logic/context";
 import { daylightAt, hourOf } from "./logic/daylight";
 import { layoutLabels, overlapRatio, rectOf, type LabelBox } from "./logic/labelLayout";
 import { nextIdleSince, shouldLounge } from "./logic/lounge";
@@ -32,6 +33,8 @@ function stateLabel(a: AgentState): string {
   if (a.state === "error") return "出錯了";
   if (a.state === "waiting") return a.waitingReason === "permission" ? "等你核准" : "等你回覆";
   if (a.stalled) return "好像卡住了";
+  const lvl = contextLevel(a);
+  if (lvl !== "ok") return lvl === "full" ? "context 要爆了" : "context 快滿了";
   return STATE_LABEL[a.state];
 }
 
@@ -275,6 +278,7 @@ export default function Office3D({ agents, theme, onSelect, selectedId, summary,
             data-state={a.state}
             data-kind={a.kind}
             data-mood={moodOf(a)}
+            data-context={contextLevel(a)}
             style={cssVars(a)}
             ref={(el) => {
               if (el) tagRefs.current.set(a.id, el);

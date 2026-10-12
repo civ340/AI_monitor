@@ -1,6 +1,7 @@
 import type { AgentState } from "@shared/types";
+import { contextLevel } from "./context";
 
-export type AlertKind = "permission" | "input";
+export type AlertKind = "permission" | "input" | "context";
 
 /**
  * 這次狀態變化要不要通知，要的話是哪一種。只在「轉換進入」waiting 時觸發一次：
@@ -10,13 +11,23 @@ export type AlertKind = "permission" | "input";
  */
 export function alertFor(prev: AgentState | undefined, next: AgentState): AlertKind | null {
   if (next.state !== "waiting") return null;
-  const reason: AlertKind = next.waitingReason === "permission" ? "permission" : "input";
+  const reason: "permission" | "input" = next.waitingReason === "permission" ? "permission" : "input";
   if (prev?.state === "waiting") {
-    const prevReason: AlertKind = prev.waitingReason === "permission" ? "permission" : "input";
+    const prevReason: "permission" | "input" = prev.waitingReason === "permission" ? "permission" : "input";
     return reason === "permission" && prevReason !== "permission" ? "permission" : null;
   }
   if (reason === "permission") return "permission";
   return prev?.state === "working" ? "input" : null;
+}
+
+/**
+ * context 用量「轉換進入」high／full 才通知：ok→high、high→full、ok→full（只一次）。
+ * prev 不存在（全新出現）或 prev／next 是 offline 都不通知；留在同一級或下降都不通知。
+ */
+export function contextAlertFor(prev: AgentState | undefined, next: AgentState): boolean {
+  if (!prev || prev.state === "offline" || next.state === "offline") return false;
+  const rank = { ok: 0, high: 1, full: 2 } as const;
+  return rank[contextLevel(next)] > rank[contextLevel(prev)];
 }
 
 /**
@@ -35,6 +46,7 @@ export function alertsForChange(
     if (before === agent) continue;
     const kind = alertFor(before, agent);
     if (kind) out.push({ agent, kind });
+    if (contextAlertFor(before, agent)) out.push({ agent, kind: "context" });
   }
   return out;
 }

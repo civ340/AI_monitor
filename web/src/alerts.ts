@@ -4,6 +4,7 @@ import { useAgentStore } from "./useAgentStream";
 import { displayName } from "./agentStyle";
 import { alertsForChange, titleWithCount, waitingCount, type AlertKind } from "./logic/notify";
 import { projectName } from "./logic/format";
+import { contextPercent } from "./logic/context";
 
 /**
  * 「等你回覆」的提醒：桌面通知、提示音、分頁標題計數。
@@ -66,13 +67,17 @@ function beep(c: AudioContext, freq: number, at: number, dur: number, type: Osci
 }
 
 /** permission＝兩聲上揚的急促提示；input＝一聲柔和的叮 */
-export function playChime(kind: AlertKind): void {
+export function playChime(kind: AlertKind, delaySec = 0): void {
   const c = ctx();
   if (!c) return;
-  const t = c.currentTime + 0.01;
+  const t = c.currentTime + 0.01 + delaySec;
   if (kind === "permission") {
     beep(c, 880, t, 0.14, "triangle", 0.22);
     beep(c, 1175, t + 0.16, 0.22, "triangle", 0.22);
+  } else if (kind === "context") {
+    // 比 input 更低、兩聲下行的短音：提醒但不急迫
+    beep(c, 523, t, 0.16, "sine", 0.16);
+    beep(c, 392, t + 0.18, 0.3, "sine", 0.16);
   } else {
     beep(c, 660, t, 0.35, "sine", 0.16);
   }
@@ -81,10 +86,21 @@ export function playChime(kind: AlertKind): void {
 function notifyDesktop(agent: AgentState, kind: AlertKind): void {
   const who = displayName(agent);
   const project = projectName(agent.cwd);
-  const title = kind === "permission" ? `${who} 需要你核准權限` : `${who} 在等你下一步`;
-  const body = [project, agent.detail].filter(Boolean).join(" · ") || "回去看看吧";
+  let title: string;
+  let body: string;
+  if (kind === "context") {
+    title = `${who} 的 context 快滿了`;
+    body = [project, `已用 ${contextPercent(agent)}%`].filter(Boolean).join(" · ");
+  } else {
+    title = kind === "permission" ? `${who} 需要你核准權限` : `${who} 在等你下一步`;
+    body = [project, agent.detail].filter(Boolean).join(" · ") || "回去看看吧";
+  }
+  showNotification(title, body, `aim-${agent.id}${kind === "context" ? "-ctx" : ""}`);
+}
+
+function showNotification(title: string, body: string, tag: string): void {
   try {
-    const n = new Notification(title, { body, tag: `aim-${agent.id}` });
+    const n = new Notification(title, { body, tag });
     n.onclick = () => {
       window.focus();
       n.close();
@@ -123,9 +139,11 @@ export function useAlerts(agents: AgentState[]): AlertControls {
   useEffect(() => {
     return useAgentStore.subscribe((state, prev) => {
       // 第一份 snapshot（含斷線重連後的第一份）只同步狀態，不是轉換 —— 判斷在 alertsForChange
+      let chimes = 0;
       for (const { agent, kind } of alertsForChange(prev, state)) {
         const s = live.current;
-        if (s.soundOn) playChime(kind);
+        // 同一次變動的多個提示音錯開 0.6 秒，避免疊在一起
+        if (s.soundOn) playChime(kind, 0.6 * chimes++);
         if (s.notifyOn && s.permission === "granted") notifyDesktop(agent, kind);
       }
     });

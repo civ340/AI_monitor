@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 import config from "@config";
 import type { AgentState } from "@shared/types";
+import { contextWarning } from "./logic/context";
 
 type AgentStyle = {
   label: string;
@@ -51,6 +52,8 @@ export function bubbleText(agent: AgentState, tick: number): string {
   // 出錯與卡住是使用者最需要知道的事，優先於一般的 detail
   if (agent.state === "error") return trim(agent.error || agent.detail || "出錯了");
   if (agent.stalled) return "好像卡住了…";
+  const ctxWarn = agent.state === "waiting" ? null : contextWarning(agent);
+  if (ctxWarn) return ctxWarn;
   if (agent.state === "waiting") {
     if (agent.detail) return trim(agent.detail);
     return agent.waitingReason === "permission" ? "需要你核准權限" : "等你下一步";
