@@ -11,7 +11,9 @@
     "start": "tsx server/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "hooks:install": "node hooks/install.mjs install",
+    "hooks:uninstall": "node hooks/install.mjs uninstall"
   },
   "dependencies": {
     "@fastify/static": "^10.1.2",

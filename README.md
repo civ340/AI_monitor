@@ -31,9 +31,33 @@ Every source above ends up as a state file or event log the monitor reads:
 #### In-session sub-agents: how they're captured
 
 Sub-agents run *inside* the parent Claude Code process and never write their own state file, so
-no collector can read them off disk directly. Instead, a project-local hook
-(`.claude/settings.local.json`) appends a small event to `.data/subagents.jsonl` on three hook
-events (plus four session-level events, below), and `server/collectors/claudeSubagents.ts` reads that log incrementally:
+no collector can read them off disk directly. Instead, a Claude Code hook (`hooks/record.mjs`)
+appends a small event to `.data/subagents.jsonl` on three hook events (plus four session-level
+events, below), and `server/collectors/claudeSubagents.ts` reads that log incrementally.
+
+**Install the hook globally (recommended)** so it fires for every Claude Code session, in any project:
+
+```bash
+npm run hooks:install                          # register in ~/.claude/settings.json
+node hooks/install.mjs install --dry-run       # preview per-event changes, write nothing
+npm run hooks:uninstall                        # remove only this tool's hook entries
+```
+
+The installer only touches entries whose command is exactly `node "<this repo>/hooks/record.mjs"`
+(the absolute path of *this* checkout): it appends its own matcher-group to each event and leaves
+every other hook, key, and key order untouched (your existing hooks on the same events keep running).
+Another tool's `…/hooks/record.mjs` is never modified or removed. Running it again is a no-op.
+**If you move the repo**, run `npm run hooks:uninstall` from the old location first (or delete the
+old entries by hand): an entry pointing at the old path is treated as someone else's and left alone,
+and the installer only prints a notice about it. A stale entry is mostly harmless — `node` just exits
+non-zero on a missing file, and the hook is async. Before every write it copies the original to
+`settings.json.aim-backup-YYYYMMDD-HHmmss` next to it, then replaces the file atomically (temp file +
+rename). If the file is not valid JSON, or `hooks` is not an object, it aborts and writes nothing.
+Uninstall removes only these entries (plus any group / event / `hooks` object left empty by that).
+To target another file use `--settings <path>` or `AIM_SETTINGS_PATH`.
+
+Manual registration, for reference (same entries the installer writes; can also go in a project's
+`.claude/settings.local.json` if you only want specific projects):
 
 ```json
 {
@@ -65,8 +89,9 @@ events (plus four session-level events, below), and `server/collectors/claudeSub
 
 `hooks/record.mjs` whitelists fields per event and never writes prompts, assistant messages, or
 transcript paths — only `ts`, `session_id`, `agent_id`/`tool_use_id`, `subagent_type`/`agent_type`,
-a truncated `description`, and `cwd`. This is currently a project-local hook registration (not
-part of the app itself), so it only fires for sessions running against this repo.
+a truncated `description`, and `cwd`. The hook only fires in sessions whose settings register it —
+hence the global install above. This repo's own `.claude/settings.local.json` may also register it;
+once installed globally that copy is redundant (Claude Code dedupes identical commands) and can be removed.
 
 The four extra events (`Notification`, `UserPromptSubmit`, `Stop`, `PostToolUse`) go to a separate
 file, `.data/session-events.jsonl`, and drive the **waiting** ("waiting for you") state. Whitelist:
@@ -75,12 +100,12 @@ notification message, prompt, `tool_input`, or `transcript_path`. Latest event p
 a permission-type Notification → waiting/permission; `idle_prompt` Notification or `Stop` →
 waiting/input; `UserPromptSubmit` / `PostToolUse` clear it. Offline sessions are never marked waiting.
 
-**Important: waiting only works for projects that have registered the hook.** The hook events are
+**Important: waiting only works for sessions where the hook is registered.** The hook events are
 the only source of the waiting *reason* and of the "Claude replied, your turn" (input) state; a
 session in a project without the hook never produces them. (Claude Code's own session-file status
 `waiting` is also honoured as a fallback and shown as waiting/permission, but without the hook you
-get no "input" state, and no way to tell a stale status from a fresh one.) Register the hook in
-every project you want watched. If the session file goes back to `busy` after a waiting event
+get no "input" state, and no way to tell a stale status from a fresh one.) Run
+`npm run hooks:install` once so every project is covered. If the session file goes back to `busy` after a waiting event
 (you approved and a long tool is running), the waiting state is cleared without needing any extra hook.
 
 **History stores no content text.** `.data/history.jsonl` only records state transitions

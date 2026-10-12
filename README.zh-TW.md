@@ -30,9 +30,30 @@
 #### session 內 subagent：怎麼抓到的
 
 subagent 跑在 parent Claude Code 行程**內部**，不會自己寫狀態檔，所以任何 collector 都無法
-直接從磁碟讀到它。改用 project-local 的 hook（`.claude/settings.local.json`）在三個 hook
-事件觸發時把一筆精簡事件 append 進 `.data/subagents.jsonl`，`server/collectors/claudeSubagents.ts`
-再增量讀取這份記錄：
+直接從磁碟讀到它。改用 Claude Code hook（`hooks/record.mjs`）在三個 hook 事件（另有四個
+session 層級事件，見下方）觸發時把一筆精簡事件 append 進 `.data/subagents.jsonl`，
+`server/collectors/claudeSubagents.ts` 再增量讀取這份記錄。
+
+**建議全域安裝 hook**，任何專案的 Claude Code session 都會觸發：
+
+```bash
+npm run hooks:install                          # 註冊到 ~/.claude/settings.json
+node hooks/install.mjs install --dry-run       # 只預覽各事件會怎麼變，不寫檔
+npm run hooks:uninstall                        # 只移除本工具的 hook 項目
+```
+
+安裝程式只動 command 正好是 `node "<這個 repo>/hooks/record.mjs"`（*這份* checkout 的絕對路徑）的項目：
+在每個事件陣列尾端追加自己的 matcher-group，其他 hook、其他 key 與 key 順序完全不動（你原本掛在
+同事件上的 hook 照常執行）；別的工具的 `…/hooks/record.mjs` 一律不改也不刪。重複執行不會重複新增。
+**repo 要搬家時**，請先在舊位置執行 `npm run hooks:uninstall`（或手動刪掉舊項目）：指向舊路徑的
+項目會被當成別人的而原封不動，安裝程式只會印出提醒。殘留的舊項目大致無害——檔案不存在時 `node`
+只會以非 0 結束，而且這個 hook 是 async。每次寫入前都會先把原檔複製成同目錄的
+`settings.json.aim-backup-YYYYMMDD-HHmmss`，再用暫存檔 + rename 原子替換。檔案不是合法 JSON、
+或 `hooks` 不是物件時會直接中止、什麼都不寫。uninstall 只移除這些項目（以及因此變空的
+group / 事件 / `hooks` 物件）。要指定別的設定檔可用 `--settings <path>` 或環境變數 `AIM_SETTINGS_PATH`。
+
+手動註冊的寫法如下供參考（與安裝程式寫入的內容相同；只想監看特定專案時，也可以放進該專案的
+`.claude/settings.local.json`）：
 
 ```json
 {
@@ -64,8 +85,9 @@ subagent 跑在 parent Claude Code 行程**內部**，不會自己寫狀態檔�
 
 `hooks/record.mjs`依事件做欄位白名單，絕不寫入 prompt、assistant 回覆內容或 transcript
 路徑 —— 只留 `ts`、`session_id`、`agent_id`/`tool_use_id`、`subagent_type`/`agent_type`、
-截斷過的 `description`、以及 `cwd`。目前這是 project-local 的 hook 註冊（不是 app 本身內建
-的功能），所以只有跑在這個 repo 底下的 session 才會觸發。
+截斷過的 `description`、以及 `cwd`。hook 只會在有註冊它的 session 裡觸發 —— 所以才建議上面的
+全域安裝。這個 repo 自己的 `.claude/settings.local.json` 可能也註冊了一份；全域裝好後那份就多餘了
+（指令字串相同時 Claude Code 會去重），可以移除。
 
 另外四個事件（`Notification`、`UserPromptSubmit`、`Stop`、`PostToolUse`）寫到另一個檔
 `.data/session-events.jsonl`，用來判斷「**等你回覆**」（waiting）狀態。白名單只有 `ts`、`ev`、
@@ -74,10 +96,10 @@ subagent 跑在 parent Claude Code 行程**內部**，不會自己寫狀態檔�
 waiting/permission；`idle_prompt` Notification 或 `Stop` → waiting/input；`UserPromptSubmit` /
 `PostToolUse` 則清除。已經 offline 的 session 不會標 waiting。
 
-**重要：waiting 只對有註冊 hook 的專案有效。** waiting 的「原因」與「Claude 回完話、換你了」
+**重要：waiting 只對有註冊 hook 的 session 有效。** waiting 的「原因」與「Claude 回完話、換你了」
 （input）都只來自 hook 事件；沒註冊 hook 的專案不會有這些訊號。（Claude Code 自己寫在 session 檔的
 `waiting` status 也會被採用當後備、顯示成 waiting/permission，但沒有 hook 就沒有 input 狀態，也分不出
-過期與否。）想被監看的每個專案都要註冊 hook。若 waiting 事件之後 session 檔的 status 變回 `busy`
+過期與否。）執行一次 `npm run hooks:install` 就能涵蓋所有專案。若 waiting 事件之後 session 檔的 status 變回 `busy`
 （你已核准、長工具執行中），waiting 會自動清除，不需要額外的 hook。
 
 **歷史檔不存內容文字。** `.data/history.jsonl` 只記狀態轉換（時間、agent id／名稱／類型／cwd、from／to），
