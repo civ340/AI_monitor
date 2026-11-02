@@ -134,6 +134,39 @@ time its turn ends, and being re-woken (e.g. via SendMessage) fires no new `Suba
 Stop only turns the character idle; it leaves after 20 s with no further Stop (each Stop restarts
 the countdown). Stops for ids never seen starting (Claude Code's internal helpers) are ignored.
 
+### Waiting queue, re-alert and mini mode
+
+A strip under the header lists every agent that is waiting for you, longest first: colored dot, name,
+project, reason (needs approval / needs reply) and a ticking elapsed time. Items waiting 5 minutes or
+more turn red. Click one (or press Enter) to open that agent's panel. The strip is hidden when
+nobody is waiting.
+
+An agent that stays waiting for 5 minutes triggers one more chime + desktop notification
+("... has been waiting for you for 5 minutes"), once per waiting episode (agent id + the time it
+entered waiting); a new episode can re-alert again. It follows the same sound / notification toggles
+and permission as the other alerts. Episodes already past 5 minutes when the page loads (or after a
+reconnect) are *not* re-alerted, so a reload never causes a burst. The threshold is `WAIT_REMIND_MS`
+in `web/src/logic/waitQueue.ts`.
+
+**Mini mode**: open `http://127.0.0.1:4321/?mini` (or click "🗗 迷你" in the header, which opens a
+360x520 window) for a compact list without the 3D scene: waiting queue on top, then every agent with
+status dot, name, project and a short state label, plus connection state and today's estimated cost
+vs budget. Alerts keep working in it, so you can leave it in a screen corner. three.js is split into
+its own lazily-loaded chunk and is not downloaded in mini mode.
+
+If the main page and the mini window are open in the same browser profile, each alert is *claimed*
+per event (key = kind + agent + waiting-since / context level / local date, stored briefly in
+`localStorage` as `aim.alertClaim:*`): the first window to claim it plays the chime / shows the
+notification, the other stays quiet. Sound and desktop notification are claimed separately, and a window
+only claims a channel it can actually deliver (sound on and AudioContext running; notifications on and
+permission granted), so a mini window whose audio is still locked leaves the chime to the main page.
+Sound / notification toggles sync across windows; the mini header has a 🔊 button, and any click in the
+mini window unlocks its audio. If sound is on but a window is still locked, the button becomes
+"🔈 click to unlock" and only unlocks/previews that window (it does not mute the others). A claim is marked
+done after delivery; if the claimant is closed or throttled, the other window takes over after a few seconds,
+and a hidden window only yields when another window is actually visible (published as `aim.win:*`).
+Without `localStorage` every window alerts on its own.
+
 ## Architecture
 
 ```
@@ -277,8 +310,65 @@ On a later day it fires again only if the cost differs from the last alert, so a
 figure with no new spending stays quiet (the figure can also drop as sessions leave, so a lower
 value still counts as new). Missing or invalid values turn the feature off.
 
-Known limitation: the "today" usage sums the cumulative usage of the sessions currently in the store,
-so a session that started before today still contributes its earlier usage. Treat it as an approximate
-threshold, not an exact daily bill.
+Today's figure comes from a small daily usage ledger (`.data/usage-daily.json`, ids/numbers/dates only,
+60-day retention): each time a session's cumulative usage is observed, the increase since the previous
+observation is added to that local day. Known limitation: the ledger only counts usage seen *after* the
+monitor first observes a session (a session already running when the monitor starts is counted from that
+point, never from zero), and a cumulative value that drops (session restart) is treated as a new baseline.
+So it can under-count but never over-counts; treat it as an estimate, not an exact bill. The summary
+endpoint always sends this ledger figure (never the old cumulative sum, which inflates), so on a fresh
+install the figure starts at $0 and grows as new usage is observed.
+
+Timeline drawer: tabs for Today / last 7 days / last 30 days (`GET /api/summary/days?days=1..30`: per
+day working and waiting hours, sub-agent count and cost) and "copy Markdown" / "download .md" buttons for
+a daily report. Multi-day history is read from `history.jsonl` plus its `.1` backup, so how far back it
+goes is limited by the 5 MB rotation.
 
 Agents whose context window passes 80% / 95% get a warning bubble and a one-time notification.
+
+### LINE push when an agent waits too long (optional)
+
+When an agent has been in `waiting` (needs your permission approval or your reply) continuously for
+`waitingMinutes`, the server pushes one LINE message to your phone — handy when you're away from the
+desk. Off unless both env vars below are set (startup prints one line saying whether it's on; the
+credentials themselves are never printed). Implementation: `server/linePush.ts`.
+
+1. In the [LINE Developers console](https://developers.line.biz/console/), create a provider and a
+   **Messaging API** channel, then add the channel's bot as a friend from your phone (QR code on the
+   *Messaging API* tab).
+2. *Messaging API* tab → issue a **Channel access token (long-lived)**.
+3. *Basic settings* tab → copy **Your user ID** (`U` + 32 hex chars) — that's the push target.
+4. Set user-level environment variables (not in `config.json`, not in any committed file), then
+   restart the server from a new terminal:
+
+```powershell
+# current session only
+$env:AIM_LINE_CHANNEL_TOKEN = "..."
+$env:AIM_LINE_TO = "Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+# or persist for your Windows user (still not in the repo)
+[Environment]::SetEnvironmentVariable("AIM_LINE_CHANNEL_TOKEN", "...", "User")
+[Environment]::SetEnvironmentVariable("AIM_LINE_TO", "Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "User")
+```
+
+The monitor strips every `AIM_LINE_*` variable (case-insensitive) from the environment of processes it
+launches (Explorer / VS Code via the open-folder buttons), so their terminals, extensions and agents
+don't inherit the token — but a user-level variable is still visible to any process you start yourself.
+
+Settings (`config.json`, all optional; invalid values fall back to the defaults):
+
+```json
+"linePush": { "waitingMinutes": 10, "includeProject": false, "maxPerHour": 6 }
+```
+
+- `waitingMinutes` (integer 1–1440, default 10): continuous waiting time before a push. One push per
+  waiting episode; leaving `waiting` and coming back starts a new episode. After a server restart the
+  clock starts from when the server first sees the agent, so a restart doesn't cause a burst.
+- `includeProject` (boolean, default false): append the working directory's **folder name** (not the path).
+- `maxPerHour` (integer 1–60, default 6): global rolling-hour cap on messages. Agents crossing the
+  threshold in the same check (or while capped) are merged into one message.
+
+**What leaves the machine** — one HTTPS POST to the hard-coded `https://api.line.me/v2/bot/message/push`
+with your token (as `Authorization: Bearer`), your user ID, and a text containing only: each agent's
+display name (e.g. `Claude Code`), the reason (`等你核准權限` / `等你回覆`), minutes waited, and — only if
+`includeProject` is true — the folder name. Never prompts, messages, `detail`, error text, tasks, or
+full paths. A 401/403 disables pushes until the next restart; 429/5xx/timeouts are dropped, not retried.

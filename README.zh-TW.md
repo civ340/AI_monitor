@@ -124,6 +124,31 @@ SendMessage 等方式重新喚醒時也不會再發 `SubagentStart`。所以收�
 20 秒內沒有新的 Stop 才離場（每次 Stop 重新起算）。沒看過 start 的 id 的 Stop（Claude Code
 內部的輔助 agent）一律忽略。
 
+### 等你處理佇列、再提醒與迷你模式
+
+標題列下方有一條「等你處理」，列出所有正在等你的 agent，等最久的排最前面：顏色點、名稱、專案、
+原因（等你核准／等你回覆）與會自己前進的等待時間。等待滿 5 分鐘的項目會變紅強調。點一下（或用
+Tab + Enter）就會開啟該 agent 的面板。沒人在等時整條隱藏。
+
+agent 持續等待滿 5 分鐘時，會再響一次提示音並跳一次桌面通知（「… 已經等你 5 分鐘了」），
+每個等待回合（agent id + 進入 waiting 的時間）只提醒一次；離開後重新進入 waiting 算新回合，可再提醒。
+遵循與其他提醒相同的提示音／通知開關與權限。頁面載入（或斷線重連）當下就已經超過 5 分鐘的回合
+**不會**補提醒，所以重新整理不會一次連響。門檻是 `web/src/logic/waitQueue.ts` 的 `WAIT_REMIND_MS`。
+
+**迷你模式**：開 `http://127.0.0.1:4321/?mini`（或按標題列的「🗗 迷你」，會開一個 360x520 的小視窗）
+就是沒有 3D 場景的精簡清單：最上面是等你處理佇列，下面每位 agent 一列（狀態點、名稱、專案、簡短狀態），
+另有連線狀態與今日估算花費／預算。提醒在迷你模式照常運作，可以放在螢幕角落常駐。three.js 已拆成
+獨立、延遲載入的 chunk，迷你模式不會下載它。
+
+主頁與迷你視窗開在同一個瀏覽器設定檔時，每則提示會先「認領」（key＝種類 + agent + 進入等待時間／context 等級／本地日期，
+暫存在 `localStorage` 的 `aim.alertClaim:*`）：先認領到的視窗出聲／跳通知，另一個不重複。聲音與桌面通知分開認領，
+且視窗只認領自己真的送得出去的管道（提示音開且 AudioContext 能出聲；通知開且權限已授權），所以迷你視窗的聲音還沒
+解鎖時，提示音會由主頁出。聲音／通知開關會跨視窗同步；迷你模式標題列有 🔊 按鈕，在迷你視窗點任何地方也會解鎖聲音。
+聲音開著但這個視窗還鎖著時，按鈕會變成「🔈 點我解鎖」，只解鎖並試聽，不會把所有視窗靜音。
+送出後認領會標記完成；認領者中途被關掉或被節流時，另一個視窗會在幾秒後接手，不會漏掉；只有在另一個視窗
+正看得到時，背景視窗才會多等一下讓位（視窗可見性登記在 `aim.win:*`）。
+沒有 `localStorage` 時每個視窗各自提示。
+
 ## 架構
 
 ```
@@ -256,7 +281,57 @@ npm start            # 只跑 server，開 http://127.0.0.1:4321
 並在首次超標時發桌面通知與提示音（一天最多一次；提示音看聲音開關，桌面通知看通知開關）。隔天只要成本跟上次通知時不同就會再發，
 沿用前一天的累計值但沒有新花費則不會重複（session 離開時數字也會變小，所以變低也算有變）。缺漏或不合法則關閉此功能。
 
-已知限制：「今日」用量是目前 store 內各 session 的累計用量加總，所以今天以前就開始的 session
-會把先前的用量一併算進來，這只是近似的門檻，不是精確的當日帳單。
+「今日」用量來自每日用量帳本（`.data/usage-daily.json`，只存 id、數字、日期，保留 60 天）：
+每次觀察到 session 的累計用量，就把和上次觀察的差額記在當天（本地日期）。已知限制：帳本只計入 monitor
+「第一次看到該 session 之後」的增量（monitor 啟動時已在跑的 session 從那一刻起算，不會從 0 算起），
+累計值變小（session 重啟）則視為新基準。所以只會少算、不會多算，屬於估算值而非精確帳單。
+摘要 API 一律回傳帳本的數字（不再退回會膨脹的舊算法：store 內各 session 累計用量加總），
+所以全新安裝時今日用量從 $0 起算，隨新觀察到的用量增加。
+
+時間軸抽屜：可切換「今日／近 7 天／近 30 天」（`GET /api/summary/days?days=1..30`：每天的工作與等待
+時數、subagent 數量與成本），並有「複製 Markdown」「下載 .md」按鈕產出日報。多日歷史讀自
+`history.jsonl` 與其 `.1` 備份，能回溯多久受 5 MB 輪替限制。
 
 agent 的 context 視窗用量超過 80%／95% 時，會顯示警告泡泡並通知一次。
+
+### agent 等太久時推播 LINE（選用）
+
+agent 持續處於 `waiting`（等你核准權限或等你回覆）達 `waitingMinutes` 分鐘時，server 會推一則 LINE
+訊息到你的手機 —— 離開座位也看得到。下面兩個環境變數都設了才會啟用（啟動時印一行說明是否啟用，
+不會印出憑證本身）。實作：`server/linePush.ts`。
+
+1. 到 [LINE Developers console](https://developers.line.biz/console/) 建 provider 與 **Messaging API**
+   channel，再用手機加這個 channel 的 bot 為好友（QR code 在 *Messaging API* 分頁）。
+2. *Messaging API* 分頁 → 發行 **Channel access token (long-lived)**。
+3. *Basic settings* 分頁 → 複製 **Your user ID**（`U` 加 32 個十六進位字元），這就是推播對象。
+4. 設成使用者層級的環境變數（不要放 `config.json`，也不要放任何會 commit 的檔案），再從新的終端機重啟 server：
+
+```powershell
+# 只在目前這個視窗有效
+$env:AIM_LINE_CHANNEL_TOKEN = "..."
+$env:AIM_LINE_TO = "Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+# 或存成 Windows 使用者環境變數（一樣不進 repo）
+[Environment]::SetEnvironmentVariable("AIM_LINE_CHANNEL_TOKEN", "...", "User")
+[Environment]::SetEnvironmentVariable("AIM_LINE_TO", "Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "User")
+```
+
+monitor 啟動的程序（開資料夾按鈕叫起的 Explorer／VS Code）會拿掉所有 `AIM_LINE_*` 變數（不分大小寫），
+所以它們的終端機、擴充套件與 agent 不會繼承 token；但使用者層級的環境變數，你自己開的任何程序仍看得到。
+
+設定（`config.json`，全部選填；不合法的值退回預設）：
+
+```json
+"linePush": { "waitingMinutes": 10, "includeProject": false, "maxPerHour": 6 }
+```
+
+- `waitingMinutes`（整數 1–1440，預設 10）：連續等待多久才推。每段 waiting 只推一次；離開 `waiting`
+  再回來算新的一段。server 重啟後從 server 第一次看到該 agent 起算，所以重啟不會一次狂推。
+- `includeProject`（布林，預設 false）：附上工作目錄的**資料夾名**（不是完整路徑）。
+- `maxPerHour`（整數 1–60，預設 6）：全域滾動一小時的訊息上限。同一次檢查（或被上限擋住期間）
+  跨過門檻的多個 agent 會合併成一則。
+
+**會離開本機的資料** —— 對寫死的 `https://api.line.me/v2/bot/message/push` 發一次 HTTPS POST，
+內容只有你的 token（`Authorization: Bearer`）、你的 user ID，以及一段文字：各 agent 的顯示名
+（如 `Claude Code`）、原因（`等你核准權限`／`等你回覆`）、等了幾分鐘，`includeProject` 為 true 時才加資料夾名。
+絕不含 prompt、對話、`detail`、錯誤訊息、tasks 或完整路徑。收到 401/403 會停用到下次重啟；
+429/5xx/逾時直接丟掉、不重試。
