@@ -14,6 +14,7 @@
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { SpawnOptions } from "node:child_process";
 import path from "node:path";
+import { scrubSecrets } from "./secretEnv.js";
 
 export type OpenTarget = "folder" | "editor";
 
@@ -270,15 +271,21 @@ export async function chooseLauncher(
   return { command: "code", args: ["--", dir] };
 }
 
+/** 會改變 Electron／Node 行為的變數（小寫） */
+const ELECTRON_NODE_VARS = new Set(["electron_run_as_node", "node_options", "electron_no_attach_console"]);
+
 /**
- * 給子程序的環境變數：拿掉會改變 Electron／Node 行為的變數。
- * ELECTRON_RUN_AS_NODE=1 會讓 Code.exe 變成 node，把目錄當成模組執行（index.js / package.json main）。
+ * 給子程序的環境變數：
+ * - 拿掉 AIM_LINE_* 憑證（scrubSecrets）：VS Code 的終端機／擴充套件／AI agent 會繼承環境，
+ *   agent 跑一次 `env`／`set` 就可能把 token 寫進對話紀錄。
+ * - 拿掉會改變 Electron／Node 行為的變數。
+ *   ELECTRON_RUN_AS_NODE=1 會讓 Code.exe 變成 node，把目錄當成模組執行（index.js / package.json main）。
+ * Windows 的環境變數名稱不分大小寫，所以一律以小寫比對。
  */
 export function childEnv(env: Env): Record<string, string> {
-  const drop = new Set(["electron_run_as_node", "node_options", "electron_no_attach_console"]);
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env)) {
-    if (v !== undefined && !drop.has(k.toLowerCase())) out[k] = v;
+  const out = scrubSecrets(env);
+  for (const k of Object.keys(out)) {
+    if (ELECTRON_NODE_VARS.has(k.toLowerCase())) delete out[k];
   }
   return out;
 }

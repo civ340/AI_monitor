@@ -247,7 +247,7 @@ export function serialize(settings, fmt) {
 }
 
 /** 讀設定檔：不存在 → null；空檔（只有空白）→ {}；不是合法 JSON → 丟錯 */
-function readSettings(file) {
+export function readSettings(file) {
   if (!existsSync(file)) return { exists: false, raw: null, settings: {}, fmt: detectFormat("") };
   const raw = readFileSync(file);
   const text = raw.toString("utf8");
@@ -271,7 +271,7 @@ export function backupStamp(d = new Date()) {
 }
 
 /** 同一秒跑兩次也不能蓋掉前一份備份 → 名稱撞到就加流水號；COPYFILE_EXCL 保證不覆寫既有檔 */
-function makeBackup(file, now) {
+export function makeBackup(file, now) {
   const base = `${file}.aim-backup-${backupStamp(now)}`;
   for (let i = 0; i < 100; i++) {
     const target = i === 0 ? base : `${base}-${i}`;
@@ -301,7 +301,7 @@ function renameWithRetry(from, to) {
 }
 
 /** 暫存檔 + rename；rename 前確認原檔沒被別人改過 */
-function atomicWrite(file, content, originalRaw) {
+export function atomicWrite(file, content, originalRaw) {
   const dir = dirname(file);
   mkdirSync(dir, { recursive: true });
   const tmp = join(dir, `.${basename(file)}.aim-tmp-${process.pid}-${Date.now()}`);
@@ -323,7 +323,7 @@ function atomicWrite(file, content, originalRaw) {
 }
 
 /** 設定檔若是 symlink（dotfiles 管理常見），要寫到實際目標，不能把 symlink 換成一般檔 */
-function resolveTarget(file) {
+export function resolveTarget(file) {
   try {
     return realpathSync(file);
   } catch {

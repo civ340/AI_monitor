@@ -3,15 +3,18 @@ import { existsSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import type { HistoryEvent, StateSnapshot, TodaySummary } from "@shared/types.js";
+import type { DaySummary, HistoryEvent, StateSnapshot, TodaySummary } from "@shared/types.js";
 import { store } from "./store.js";
-import { computeTodaySummary, HISTORY_FILE, HISTORY_LIMIT, readHistory, readTodayEvents, startOfToday } from "./history.js";
+import { computeTodaySummary, HISTORY_FILE, HISTORY_LIMIT, HistoryDaysIndex, localDateKey, parseDays, readHistory, readTodayEvents, startOfToday } from "./history.js";
+import { startUsageLedger, UsageLedger } from "./usageLedger.js";
 import { startCollectors, stopCollectors } from "./collectors/index.js";
 import { registerOpenRoute } from "./openCwd.js";
 import { createReadyGate } from "./ready.js";
 import { registerEventsRoute } from "./eventsRoute.js";
 import { HEARTBEAT_FILE, readHeartbeat, startHeartbeat } from "./heartbeat.js";
 import { createShutdownHandler, shutdownSignals } from "./shutdown.js";
+import { startLinePush } from "./linePush.js";
+import { pruneNativeCost } from "./nativeCost.js";
 
 const PORT = 4321;
 /** 這頁會顯示跨專案的工作內容，只綁 loopback，絕不對外 */
@@ -26,6 +29,10 @@ const VITE_DEV_PORT = 5173;
  */
 const READY_MAX_WAIT_MS = 5_000;
 const ready = createReadyGate(READY_MAX_WAIT_MS);
+
+/** 每日用量帳本（語意見 usageLedger.ts） */
+const ledger = new UsageLedger();
+let ledgerTimer: { stop(): void } | undefined;
 
 const app = Fastify({ logger: { transport: undefined, level: "warn" } });
 
@@ -59,7 +66,29 @@ app.get("/api/summary/today", async (): Promise<TodaySummary> => {
   const now = Date.now();
   const since = startOfToday(now);
   // 摘要吃完整的今日事件（不套 /api/history 的筆數上限）
-  return computeTodaySummary(await readTodayEvents(HISTORY_FILE, now), store.all(), since, now);
+  const summary = computeTodaySummary(await readTodayEvents(HISTORY_FILE, now), store.all(), since, now);
+  ledger.observe(store.all(), now);
+  const usageToday = ledger.dailyUsage(localDateKey(now));
+  // 帳本還沒有今天的增量（剛啟動）也回 0 的 usageToday：它是「看到之後的增量」，不是 store 累計
+  summary.usageToday = usageToday ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, costUsd: 0 };
+  return summary;
+});
+
+/**
+ * 近 N 天（含今天）逐日統計。工作／等待時間來自 history.jsonl（含 .1），
+ * 能回溯多久受 5 MB rotate 限制（只保留目前檔與一份 .1）；更早的日子會是空的。
+ */
+const daysIndex = new HistoryDaysIndex(HISTORY_FILE);
+
+app.get("/api/summary/days", async (req, reply): Promise<DaySummary[] | { error: string }> => {
+  const days = parseDays((req.query as { days?: unknown }).days);
+  if (days === null) {
+    reply.code(400);
+    return { error: "days must be an integer between 1 and 30" };
+  }
+  const now = Date.now();
+  ledger.observe(store.all(), now);
+  return daysIndex.days(days, now, (date) => ledger.dailyUsage(date));
 });
 
 // 點角色 → 本機開啟該 agent 的工作目錄。安全設計見 server/openCwd.ts 檔頭。
@@ -87,8 +116,11 @@ if (existsSync(publicDir)) {
 }
 
 let heartbeat: { stop(): void } | undefined;
+let linePush: { stop(): void } | undefined;
 const shutdown = createShutdownHandler(async (): Promise<void> => {
   heartbeat?.stop();
+  ledgerTimer?.stop();
+  linePush?.stop();
   // 先同步把「所有 agent 離場」寫進歷史，確保在 exit 前落地；之後 store 不再寫歷史
   store.recordShutdown();
   store.stopStallTimer();
@@ -106,8 +138,12 @@ store.recordServerStart(Date.now(), readHeartbeat(HEARTBEAT_FILE));
 heartbeat = startHeartbeat(HEARTBEAT_FILE);
 store.startStallTimer();
 store.startMidnightTimer();
+// waiting 太久推 LINE（憑證只讀環境變數，沒設就不啟用；見 server/linePush.ts）
+linePush = startLinePush(() => store.all());
 // 先 listen 再起 collector：collector 的首次掃描（含 transcript 初讀）不該擋住服務上線，
 // 資料到了會經 store 推播給已連上的前端（/events 與 /api/state 會等 ready 才送 snapshot）。
+pruneNativeCost();
+ledgerTimer = startUsageLedger(ledger, () => store.all());
 await app.listen({ port: PORT, host: HOST });
 console.log(`[ai-monitor] collector service → http://${HOST}:${PORT}`);
 await startCollectors();

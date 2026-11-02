@@ -13,7 +13,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "hooks:install": "node hooks/install.mjs install",
-    "hooks:uninstall": "node hooks/install.mjs uninstall"
+    "hooks:uninstall": "node hooks/install.mjs uninstall",
+    "statusline:install": "node hooks/statusline.mjs install",
+    "statusline:uninstall": "node hooks/statusline.mjs uninstall"
   },
   "dependencies": {
     "@fastify/static": "^10.1.2",

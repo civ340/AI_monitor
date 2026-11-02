@@ -15,6 +15,7 @@ import {
   type SessionEventsState,
 } from "./sessionEvents.js";
 import { createTranscriptUsageReader } from "./claudeUsage.js";
+import { isNativeStale, readNativeCost } from "../nativeCost.js";
 
 const SESSIONS_DIR = join(homedir(), ".claude", "sessions");
 
@@ -216,6 +217,13 @@ async function toAgent(
   const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0;
   const tasks = await readTasks(sessionId);
   const transcript = await usageReader.read(sessionId, typeof raw.cwd === "string" ? raw.cwd : undefined);
+  // 成本：Claude Code 原生值（狀態列旁路寫入）優先，沒有才用 token 估算 —— 同 claude-hud
+  // （旁路停掉後檔案會留著；transcript 已經往前走很久就當過時，退回估算）
+  const native = transcript.usage ? await readNativeCost(sessionId) : undefined;
+  const usage =
+    transcript.usage && native && !isNativeStale(native, transcript.mtimeMs)
+      ? { ...transcript.usage, costUsd: native.costUsd, costSource: "native" as const }
+      : transcript.usage;
   // 真實活動 = 狀態檔更新、transcript 寫入、hook 事件中最新的一個
   const lastActivityAt = latestOf(updatedAt, transcript.mtimeMs, lastEventTs(events, sessionId));
   const state = deriveState(raw.status, updatedAt, lastActivityAt);
@@ -233,7 +241,7 @@ async function toAgent(
     tasks,
     updatedAt,
     lastActivityAt,
-    usage: transcript.usage,
+    usage,
   };
   // hook 事件（有原因）疊上去；核准後 status 變回 busy 時 waitingFor 會回 undefined（見 sessionEvents）
   return { agent: applyWaiting(agent, waitingFor(events, sessionId, { status: raw.status, updatedAt })), sessionId };

@@ -30,8 +30,13 @@ export type AgentUsage = {
   contextTokens?: number;
   /** 該模型的 context 上限（token）；模型不在價格表內時不填 */
   contextLimit?: number;
-  /** 依 server/pricing.ts 的估算價格算出的美元成本；模型不明時不填（Codex 一律不填） */
+  /**
+   * 美元成本。有 Claude Code 原生值（cost.total_cost_usd，經 hooks/statusline-cost.mjs）就用它，
+   * 否則依 server/pricing.ts 估算；模型不明時不填（Codex 一律不填）
+   */
   costUsd?: number;
+  /** costUsd 的來源：native＝Claude Code 原生值；未填＝token 估算 */
+  costSource?: "native";
 };
 
 export type AgentTask = {
@@ -144,6 +149,24 @@ export type TodaySummary = {
     cacheCreationTokens: number;
     costUsd: number;
   };
+  /**
+   * 由用量帳本（.data/usage-daily.json）算出的「今天實際新增」用量。
+   * 只從 monitor 第一次看到該 session 之後的增量算起（會少算、不會多算）。/api/summary/today 一律帶此欄位（帳本還沒有紀錄時為全 0），所以全新安裝從 $0 起算、隨新觀察到的用量增加；不會退回 usage 累計加總（那會膨脹）。
+   */
+  usageToday?: TodaySummary["usage"];
+};
+
+/** 逐日摘要（GET /api/summary/days?days=N，舊→新，空的日子也有一筆） */
+export type DaySummary = {
+  /** 本地日期 YYYY-MM-DD */
+  date: string;
+  /** 該日本地 00:00（epoch ms） */
+  since: number;
+  /** 常駐 agent 工作／等待時間加總（多個 agent 同時工作會相加＝agent 工時） */
+  workingMs: number;
+  waitingMs: number;
+  subagents: { count: number; totalMs: number };
+  usage: TodaySummary["usage"];
 };
 
 /** 首屏快照：GET /api/state */

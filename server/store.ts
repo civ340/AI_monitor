@@ -221,7 +221,10 @@ function sameUsage(a: AgentState["usage"], b: AgentState["usage"]): boolean {
     a.inputTokens === b.inputTokens &&
     a.outputTokens === b.outputTokens &&
     a.cacheReadTokens === b.cacheReadTokens &&
-    a.cacheCreationTokens === b.cacheCreationTokens
+    a.cacheCreationTokens === b.cacheCreationTokens &&
+    // 原生成本由狀態列另外寫入，token 沒變時成本也可能變
+    a.costUsd === b.costUsd &&
+    a.costSource === b.costSource
   );
 }
 

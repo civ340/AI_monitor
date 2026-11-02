@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileOptions } from "node:child_process";
+import { scrubSecrets, type Env } from "../secretEnv.js";
 
 /**
  * PID 回收偵測。Claude Code 的 session 檔有 procStart（Windows FILETIME，100ns 為單位的整數字串，
@@ -55,18 +56,37 @@ export function createProcStartChecker(
   };
 }
 
-/** Windows：用 PowerShell 取 process 啟動時間的 FILETIME（字串）。pid 不存在或失敗回 null */
-export function queryProcStartWindows(pid: number): Promise<string | null> {
+/** child_process.execFile 中我們用得到的簽章（測試注入用） */
+export type ExecFileLike = (
+  file: string,
+  args: readonly string[],
+  options: ExecFileOptions,
+  callback: (err: Error | null, stdout: string | Buffer, stderr: string | Buffer) => void,
+) => unknown;
+
+/**
+ * Windows：用 PowerShell 取 process 啟動時間的 FILETIME（字串）。pid 不存在或失敗回 null。
+ * env 明確傳 scrubSecrets 後的版本：不帶 env 會讓這個週期性子程序繼承 AIM_LINE_* 憑證。
+ */
+export function queryProcStartWindows(
+  pid: number,
+  run: ExecFileLike = execFile as unknown as ExecFileLike,
+  env: Env = process.env,
+): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${Math.trunc(pid)} -ErrorAction Stop).StartTime.ToFileTimeUtc()`],
-      { timeout: QUERY_TIMEOUT_MS, windowsHide: true },
-      (err, stdout) => {
-        const out = String(stdout).trim();
-        resolve(!err && /^\d{15,20}$/.test(out) ? out : null);
-      },
-    );
+    try {
+      run(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${Math.trunc(pid)} -ErrorAction Stop).StartTime.ToFileTimeUtc()`],
+        { timeout: QUERY_TIMEOUT_MS, windowsHide: true, env: scrubSecrets(env) },
+        (err, stdout) => {
+          const out = String(stdout).trim();
+          resolve(!err && /^\d{15,20}$/.test(out) ? out : null);
+        },
+      );
+    } catch {
+      resolve(null);
+    }
   });
 }
 

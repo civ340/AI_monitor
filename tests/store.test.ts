@@ -19,13 +19,16 @@ describe("sameAgent 新欄位", () => {
     expect(sameAgent(a, agent({ error: "boom" }))).toBe(false);
     expect(sameAgent(a, agent({ stalled: true }))).toBe(false);
   });
-  it("usage 的 token 數變了算不同；沒變（含 costUsd/contextTokens）算相同", () => {
+  it("usage 的 token 數或成本變了算不同；只有 contextTokens 變算相同", () => {
     const u = { inputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheCreationTokens: 1 };
     const base = agent({ usage: u });
     expect(sameAgent(base, agent({ usage: { ...u, outputTokens: 2 } }))).toBe(false);
     expect(sameAgent(base, agent({ usage: { ...u, cacheReadTokens: 9 } }))).toBe(false);
     expect(sameAgent(a, base)).toBe(false);
-    expect(sameAgent(base, agent({ usage: { ...u, costUsd: 5 } }))).toBe(true);
+    // 原生成本由狀態列另外寫入，token 沒變時成本也可能變 → 要推播
+    expect(sameAgent(base, agent({ usage: { ...u, costUsd: 5 } }))).toBe(false);
+    expect(sameAgent(agent({ usage: { ...u, costUsd: 5 } }), agent({ usage: { ...u, costUsd: 5, costSource: "native" } }))).toBe(false);
+    expect(sameAgent(base, agent({ usage: { ...u, contextTokens: 9 } }))).toBe(true);
   });
   it("只有 updatedAt / lastActivityAt 變（心跳）仍視為相同", () => {
     expect(sameAgent(a, agent({ updatedAt: NOW + 1, lastActivityAt: NOW + 1 }))).toBe(true);

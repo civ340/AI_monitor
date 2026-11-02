@@ -178,6 +178,21 @@ describe("POST /api/open 成功路徑", () => {
     expect(env.PATH).toBe("C:\\Windows");
   });
 
+  it("editor / folder 啟動的程序都不會繼承 LINE 憑證（AIM_LINE_*）", async () => {
+    await app.close();
+    await build({ env: { ...WIN_ENV, AIM_LINE_CHANNEL_TOKEN: "secret-token", aim_line_to: "U0123" } });
+    expect((await post({ id: "claude:a", target: "editor" })).statusCode).toBe(204);
+    clock += 2000;
+    expect((await post({ id: "claude:a", target: "folder" })).statusCode).toBe(204);
+    expect(spawn.calls).toHaveLength(2);
+    for (const call of spawn.calls) {
+      const env = call.options.env as Record<string, string>;
+      expect(Object.keys(env).some((k) => k.toLowerCase().startsWith("aim_line_"))).toBe(false);
+      expect(JSON.stringify(env)).not.toContain("secret-token");
+      expect(env.PATH).toBe("C:\\Windows");
+    }
+  });
+
   it("charset 參數的 application/json 也接受", async () => {
     const res = await post({ id: "claude:a", target: "folder" }, { "content-type": "application/json; charset=utf-8" });
     expect(res.statusCode).toBe(204);
@@ -468,5 +483,31 @@ describe("checkRequestHeaders", () => {
 describe("childEnv", () => {
   it("大小寫不拘地拿掉 ELECTRON_RUN_AS_NODE / NODE_OPTIONS", () => {
     expect(childEnv({ electron_run_as_node: "1", Node_Options: "x", Path: "p", EMPTY: undefined })).toEqual({ Path: "p" });
+  });
+
+  it("拿掉 ELECTRON_NO_ATTACH_CONSOLE", () => {
+    expect(childEnv({ ELECTRON_NO_ATTACH_CONSOLE: "1", Path: "p" })).toEqual({ Path: "p" });
+  });
+
+  it("大小寫不拘地拿掉 LINE 憑證（AIM_LINE_*），不外洩給 VS Code／agent", () => {
+    const out = childEnv({
+      AIM_LINE_CHANNEL_TOKEN: "secret-token",
+      aim_line_to: "U0123",
+      Aim_Line_Future_Secret: "x",
+      Path: "p",
+    });
+    expect(out).toEqual({ Path: "p" });
+    expect(JSON.stringify(out)).not.toContain("secret-token");
+  });
+
+  it("其他變數保留，包括名稱相近但不在 AIM_LINE_ 命名空間的", () => {
+    const env = {
+      Path: "p",
+      USERPROFILE: "C:\\Users\\u",
+      AIM_OTHER: "keep",
+      AIM_LINEX: "keep",
+      MY_AIM_LINE_TOKEN: "keep",
+    };
+    expect(childEnv(env)).toEqual(env);
   });
 });

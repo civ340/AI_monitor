@@ -1,8 +1,8 @@
 import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AgentState, HistoryEvent, TodaySummary } from "@shared/types.js";
+import type { AgentState, DaySummary, HistoryEvent, TodaySummary } from "@shared/types.js";
 
 export const HISTORY_FILE = fileURLToPath(new URL("../.data/history.jsonl", import.meta.url));
 
@@ -140,6 +140,10 @@ async function readJsonl(file: string): Promise<HistoryEvent[]> {
   } catch {
     return [];
   }
+  return parseJsonlText(text);
+}
+
+function parseJsonlText(text: string): HistoryEvent[] {
   const out: HistoryEvent[] = [];
   for (const line of text.split("\n")) {
     if (!line) continue;
@@ -220,7 +224,34 @@ export function computeTodaySummary(
   since: number,
   now: number,
 ): TodaySummary {
-  const sorted = events.filter((e) => e.ts >= since).sort((a, b) => a.ts - b.ts);
+  const w = summarizeWindow(events, since, now);
+  const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, costUsd: 0 };
+  for (const a of current) {
+    if (!a.usage) continue;
+    usage.inputTokens += a.usage.inputTokens;
+    usage.outputTokens += a.usage.outputTokens;
+    usage.cacheReadTokens += a.usage.cacheReadTokens;
+    usage.cacheCreationTokens += a.usage.cacheCreationTokens;
+    usage.costUsd += a.usage.costUsd ?? 0;
+  }
+  return { since, agents: w.agents, subagents: w.subagents, usage };
+}
+
+/**
+ * 時間窗口 [since, end) 的 agent／subagent 統計，純函式（computeTodaySummary 與逐日統計共用）。
+ * 窗口內仍開著的段落結束在 end。tailMarker：窗口之後的第一筆 server-start 標記（可省略），
+ * 讓「強制結束、跨過午夜才重啟」的段落結在心跳時間，而不是被撐到窗口結尾。
+ */
+function summarizeWindow(
+  events: readonly HistoryEvent[],
+  since: number,
+  end: number,
+  tailMarker?: HistoryEvent,
+): Pick<TodaySummary, "agents" | "subagents"> {
+  const now = end;
+  const sorted = events.filter((e) => e.ts >= since && e.ts < end);
+  if (tailMarker) sorted.push(tailMarker);
+  sorted.sort((a, b) => a.ts - b.ts);
 
   const residents = new Map<string, TodaySummary["agents"][number] & { seg?: Seg }>();
   const byType: TodaySummary["subagents"]["byType"] = {};
@@ -258,14 +289,14 @@ export function computeTodaySummary(
 
   for (const e of sorted) {
     if (e.marker === "server-start") {
-      const end = markerEnd(e, lastTs);
+      const stop = Math.min(markerEnd(e, lastTs), now);
       for (const r of residents.values()) {
         if (r.seg) {
-          closeResident(r, end);
-          r.lastSeen = Math.max(r.lastSeen, end);
+          closeResident(r, stop);
+          r.lastSeen = Math.max(r.lastSeen, stop);
         }
       }
-      for (const id of [...openSub.keys()]) closeSub(id, end);
+      for (const id of [...openSub.keys()]) closeSub(id, stop);
       continue;
     }
     lastTs = e.ts;
@@ -320,20 +351,269 @@ export function computeTodaySummary(
   }
   for (const id of [...openSub.keys()]) closeSub(id, now);
 
-  const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, costUsd: 0 };
-  for (const a of current) {
-    if (!a.usage) continue;
-    usage.inputTokens += a.usage.inputTokens;
-    usage.outputTokens += a.usage.outputTokens;
-    usage.cacheReadTokens += a.usage.cacheReadTokens;
-    usage.cacheCreationTokens += a.usage.cacheCreationTokens;
-    usage.costUsd += a.usage.costUsd ?? 0;
-  }
-
   return {
-    since,
     agents: [...residents.values()].map(({ seg: _seg, ...rest }) => rest),
     subagents: { count: subCount, totalMs: subTotal, byType },
-    usage,
   };
+}
+
+// ---------- 逐日統計 ----------
+
+/** 逐日統計最多幾天 */
+export const MAX_SUMMARY_DAYS = 30;
+
+/** days 必須是 1..30 的整數字串；沒給＝7。不合法回 null */
+export function parseDays(q: unknown): number | null {
+  if (q === undefined) return 7;
+  if (typeof q !== "string" || !/^\d{1,3}$/.test(q)) return null;
+  const n = Number(q);
+  return n >= 1 && n <= MAX_SUMMARY_DAYS ? n : null;
+}
+
+/** 本地日期 YYYY-MM-DD */
+export function localDateKey(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** 本地 00:00 起算偏移 offsetDays 天的 00:00（用 setDate，DST 當天不是 24 小時） */
+export function dayStartOffset(now: number, offsetDays: number): number {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + offsetDays);
+  return d.getTime();
+}
+
+const EMPTY_USAGE: DaySummary["usage"] = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, costUsd: 0 };
+
+/**
+ * 單日 [dayStart, dayEnd) 的統計。開著的段落結束在 min(dayEnd, now)；未來的日子是空的。
+ * events 需涵蓋該日與其後（用來找窗口後的 server-start 標記），可以多給。
+ * usage 由呼叫端（用量帳本）提供，沒有就是 0。
+ */
+export function computeDaySummary(
+  events: readonly HistoryEvent[],
+  dayStart: number,
+  dayEnd: number,
+  now: number,
+  usage?: DaySummary["usage"],
+): DaySummary {
+  const end = Math.min(dayEnd, now);
+  let tail: HistoryEvent | undefined;
+  if (end >= dayEnd) {
+    // 窗口之後第一筆事件若是 server-start 標記，開著的段落要結在它的心跳
+    let best: HistoryEvent | undefined;
+    for (const e of events) if (e.ts >= dayEnd && (!best || e.ts < best.ts)) best = e;
+    if (best?.marker === "server-start") tail = best;
+  }
+  const w = end > dayStart ? summarizeWindow(events, dayStart, end, tail) : { agents: [], subagents: { count: 0, totalMs: 0, byType: {} } };
+  let workingMs = 0;
+  let waitingMs = 0;
+  for (const a of w.agents) {
+    if (a.kind !== "resident") continue;
+    workingMs += a.workingMs;
+    waitingMs += a.waitingMs;
+  }
+  return {
+    date: localDateKey(dayStart),
+    since: dayStart,
+    workingMs,
+    waitingMs,
+    subagents: { count: w.subagents.count, totalMs: w.subagents.totalMs },
+    usage: usage ?? { ...EMPTY_USAGE },
+  };
+}
+
+/** 第一個 ts >= t 的索引（events 需已依 ts 排序） */
+function lowerBound(events: readonly HistoryEvent[], t: number): number {
+  let lo = 0;
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (events[mid]!.ts < t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function isSorted(events: readonly HistoryEvent[]): boolean {
+  for (let i = 1; i < events.length; i++) if (events[i - 1]!.ts > events[i]!.ts) return false;
+  return true;
+}
+
+/**
+ * 單日統計（不含用量）；events 必須已依 ts 排序。與 computeDaySummary 語意相同，
+ * 但用二分搜尋切出該日區間，窗口後的第一筆事件就是 sorted[lowerBound(dayEnd)]。
+ * lim：窗口後第一筆事件的 ts（沒有就 undefined）——結果只依賴 ts < lim 的事件，快取失效用。
+ */
+function dayCore(sorted: readonly HistoryEvent[], dayStart: number, dayEnd: number, now: number): { sum: DaySummary; lim: number | undefined } {
+  const end = Math.min(dayEnd, now);
+  const next = sorted[lowerBound(sorted, dayEnd)];
+  let w: Pick<TodaySummary, "agents" | "subagents"> = { agents: [], subagents: { count: 0, totalMs: 0, byType: {} } };
+  if (end > dayStart) {
+    const tail = end >= dayEnd && next?.marker === "server-start" ? next : undefined;
+    w = summarizeWindow(sorted.slice(lowerBound(sorted, dayStart), lowerBound(sorted, end)), dayStart, end, tail);
+  }
+  return { sum: toDaySummary(w, dayStart, undefined), lim: next?.ts };
+}
+
+function toDaySummary(w: Pick<TodaySummary, "agents" | "subagents">, dayStart: number, usage: DaySummary["usage"] | undefined): DaySummary {
+  let workingMs = 0;
+  let waitingMs = 0;
+  for (const a of w.agents) {
+    if (a.kind !== "resident") continue;
+    workingMs += a.workingMs;
+    waitingMs += a.waitingMs;
+  }
+  return {
+    date: localDateKey(dayStart),
+    since: dayStart,
+    workingMs,
+    waitingMs,
+    subagents: { count: w.subagents.count, totalMs: w.subagents.totalMs },
+    usage: usage ?? { ...EMPTY_USAGE },
+  };
+}
+
+/** 最近 days 天（含今天），舊→新，空的日子也會有一筆。usageFor：本地日期 → 當日用量。單趟：二分切日，O(N + days·k) */
+export function computeDays(
+  events: readonly HistoryEvent[],
+  days: number,
+  now: number,
+  usageFor?: (date: string) => DaySummary["usage"] | undefined,
+): DaySummary[] {
+  const sorted = isSorted(events) ? events : [...events].sort((a, b) => a.ts - b.ts);
+  const out: DaySummary[] = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const start = dayStartOffset(now, -i);
+    const end = dayStartOffset(now, -i + 1);
+    out.push(withUsage(dayCore(sorted, start, end, now).sum, usageFor));
+  }
+  return out;
+}
+
+function withUsage(sum: DaySummary, usageFor?: (date: string) => DaySummary["usage"] | undefined): DaySummary {
+  return { ...sum, subagents: { ...sum.subagents }, usage: usageFor?.(sum.date) ?? { ...EMPTY_USAGE } };
+}
+
+/**
+ * GET /api/summary/days 用的索引：增量讀 history 檔 + 過去日子的摘要快取。
+ *
+ * 讀檔：記憶體保留已排序的事件。每次 refresh 先 stat——
+ * - .1 的 (ino,size,mtime) 變了（rotate）或目前檔比已讀位移小（被截斷／換檔）→ 全部重讀、清空快取；
+ * - 目前檔變大 → 只讀新增的完整行（位移推進到最後一個換行，半行留到下次）；沒變 → 不讀檔。
+ * 快取：只存「已完整結束（dayEnd <= now）且窗口後已有事件」的日子（今天一律重算；窗口後還沒有事件時，
+ * 之後可能冒出 server-start 標記改變結果，所以不存）。條目記 lim＝窗口後第一筆事件的 ts，
+ * 結果只取決於 ts < lim 的事件。檔案是 append-only，新事件通常 ts=現在，不會影響過去日子；
+ * 但為了正確，增量讀到的新事件若最小 ts < 某條目的 lim（遲到的舊 ts 事件，或亂序），就丟掉該條目。
+ * 用量（帳本）每次現取、不進快取。
+ */
+export class HistoryDaysIndex {
+  private events: HistoryEvent[] = [];
+  private loaded = false;
+  private oldSig = "";
+  private offset = 0;
+  private cache = new Map<string, { sum: DaySummary; lim: number }>();
+  private chain: Promise<unknown> = Promise.resolve();
+
+  constructor(private file: string) {}
+
+  /** 測試用：快取目前條目數 */
+  get cachedDays(): number {
+    return this.cache.size;
+  }
+
+  async days(days: number, now: number, usageFor?: (date: string) => DaySummary["usage"] | undefined): Promise<DaySummary[]> {
+    const run = this.chain.then(() => this.refresh(now));
+    this.chain = run.catch(() => undefined);
+    await run;
+    const out: DaySummary[] = [];
+    for (let i = days - 1; i >= 0; i--) {
+      const start = dayStartOffset(now, -i);
+      const end = dayStartOffset(now, -i + 1);
+      const key = localDateKey(start);
+      let sum = this.cache.get(key)?.sum;
+      if (!sum) {
+        const c = dayCore(this.events, start, end, now);
+        sum = c.sum;
+        if (end <= now && c.lim !== undefined) this.cache.set(key, { sum, lim: c.lim });
+      }
+      out.push(withUsage(sum, usageFor));
+    }
+    return out;
+  }
+
+  private async refresh(now: number): Promise<void> {
+    let sig = "none";
+    try {
+      const st = await stat(this.file + ".1");
+      sig = `${st.ino}:${st.size}:${st.mtimeMs}`;
+    } catch {
+      // 沒有 .1
+    }
+    let size = 0;
+    try {
+      size = (await stat(this.file)).size;
+    } catch {
+      // 目前檔不存在
+    }
+    if (!this.loaded || sig !== this.oldSig || size < this.offset) {
+      await this.fullLoad(sig, now);
+      return;
+    }
+    if (size === this.offset) return;
+    const { events, consumed } = await readFrom(this.file, this.offset, size);
+    this.offset += consumed;
+    if (events.length === 0) return;
+    let prev = this.events.length > 0 ? this.events[this.events.length - 1]!.ts : -Infinity;
+    let minTs = Infinity;
+    let ordered = true;
+    for (const e of events) {
+      if (e.ts < minTs) minTs = e.ts;
+      if (e.ts < prev) ordered = false;
+      prev = e.ts;
+      this.events.push(e);
+    }
+    if (!ordered) this.events.sort((a, b) => a.ts - b.ts);
+    for (const [k, v] of this.cache) if (minTs < v.lim) this.cache.delete(k);
+  }
+
+  private async fullLoad(sig: string, now: number): Promise<void> {
+    this.cache.clear();
+    const [old, cur] = await Promise.all([readJsonl(this.file + ".1"), readFrom(this.file, 0, Infinity)]);
+    const cutoff = dayStartOffset(now, -(MAX_SUMMARY_DAYS - 1));
+    this.events = [...old, ...cur.events].filter((e) => e.ts >= cutoff).sort((a, b) => a.ts - b.ts);
+    this.offset = cur.consumed;
+    this.oldSig = sig;
+    this.loaded = true;
+  }
+}
+
+/** 從 from 讀到 to（或檔尾）的完整行；回傳事件與實際消耗的位元組（止於最後一個換行） */
+async function readFrom(file: string, from: number, to: number): Promise<{ events: HistoryEvent[]; consumed: number }> {
+  let fh;
+  try {
+    fh = await open(file, "r");
+  } catch {
+    return { events: [], consumed: 0 };
+  }
+  try {
+    const size = (await fh.stat()).size;
+    const len = Math.max(0, Math.min(size, to) - from);
+    if (len === 0) return { events: [], consumed: 0 };
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const { bytesRead } = await fh.read(buf, got, len - got, from + got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    const nl = buf.subarray(0, got).lastIndexOf(0x0a);
+    if (nl < 0) return { events: [], consumed: 0 };
+    return { events: parseJsonlText(buf.toString("utf8", 0, nl + 1)), consumed: nl + 1 };
+  } catch {
+    return { events: [], consumed: 0 };
+  } finally {
+    await fh.close();
+  }
 }
