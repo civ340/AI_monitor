@@ -4,6 +4,8 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buildOffice, CAST_LAYER, type BoardData, type Occupant, type Office } from "../scene3d/office";
 import { daylightAt, lerpColor, WARM_TINT, type Daylight } from "../logic/daylight";
 import { PALETTES, type ScenePalette } from "../scene3d/palette";
+import { buildEnvironment, type Environment } from "../scene3d/environments";
+import type { SceneId } from "../sceneList";
 import { makeAnimeCharacter } from "./animeCast";
 import { setOutlineColor } from "../charstyle/toon";
 
@@ -36,6 +38,8 @@ type Options = {
 export type OfficeHandle = {
   setOccupants: (list: Occupant[]) => void;
   setTheme: (themeId: string) => void;
+  /** 換場景（地板外面的環境）；辦公室本體與角色不重建 */
+  setScene: (id: SceneId) => void;
   /** 日夜循環：天空色與燈光倍率，由外面依真實時間算好傳進來 */
   setDaylight: (d: Daylight) => void;
   setBoard: (data: BoardData) => void;
@@ -102,21 +106,74 @@ export function useOfficeScene(
     office.setFactory(({ id, accent }) => makeAnimeCharacter(id, accent));
     scene.add(office.root);
 
-    // 日夜循環疊在主題之上：主題決定基色，這裡只乘倍率、染一點暖色、換窗外天空
+    // 背景：沒有牆，整片是天空漸層 —— 上緣是日夜循環的天空色，往下融進主題色。
+    // 地平線那一段跟霧同色，地板邊緣才會自然淡進背景，不會看到一條硬邊
+    const skyCanvas = document.createElement("canvas");
+    skyCanvas.width = 2;
+    skyCanvas.height = 256;
+    const skyTex = new THREE.CanvasTexture(skyCanvas);
+    skyTex.colorSpace = THREE.SRGBColorSpace;
+    const hex = (c: number): string => `#${c.toString(16).padStart(6, "0")}`;
+    function paintSky(top: number, horizon: number): void {
+      const ctx = skyCanvas.getContext("2d");
+      if (!ctx) return;
+      const g = ctx.createLinearGradient(0, 0, 0, skyCanvas.height);
+      g.addColorStop(0, hex(top));
+      g.addColorStop(0.55, hex(lerpColor(top, horizon, 0.6)));
+      g.addColorStop(1, hex(horizon));
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, skyCanvas.width, skyCanvas.height);
+      skyTex.needsUpdate = true;
+    }
+    scene.background = skyTex;
+
+    // 場景環境：地面、遠景、天空配色；換場景只換這一組
+    let env: Environment = buildEnvironment("sky");
+    let envId: SceneId = "sky";
+    scene.add(env.group);
+
+    // 夜空的星星：所有場景共用一組，天色暗時才出現（星空場景自己有更密的星星，這組就收起來）
+    const starGeo = new THREE.BufferGeometry();
+    {
+      const N = 500;
+      const pos = new Float32Array(N * 3);
+      for (let i = 0; i < N; i++) {
+        // 固定的黃金角分布：每次載入位置一樣，也不會擠成一團
+        const u = i * 2.399963;
+        const v = Math.acos(1 - ((i + 0.5) / N) * 0.95);
+        pos[i * 3] = Math.sin(v) * Math.cos(u) * 95;
+        pos[i * 3 + 1] = Math.cos(v) * 95 - 6;
+        pos[i * 3 + 2] = Math.sin(v) * Math.sin(u) * 95;
+      }
+      starGeo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    }
+    const starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 1.6, sizeAttenuation: false, fog: false, transparent: true, opacity: 0.85 });
+    const nightStars = new THREE.Points(starGeo, starMat);
+    nightStars.visible = false;
+    scene.add(nightStars);
+    /** 夜班主題時固定用深夜的光線與天空，不跟真實時間走 —— 不然傍晚選夜班會看到橘色天空配深色地板 */
+    const MIDNIGHT = daylightAt(0);
+
+    // 日夜循環疊在主題之上：主題決定基色，這裡只乘倍率、染一點暖色、換天空色
     let daylight: Daylight = daylightAt(12);
     function applyPalette(p: ScenePalette): void {
       palette = p;
       office.applyPalette(p);
-      scene.background = new THREE.Color(p.fog);
-      scene.fog = new THREE.Fog(p.fog, 26, 55);
+      // 夜班＝整個場景都是晚上：天空、光線、遠景物件一起變，人物與家具才不會跟背景像兩個時段
+      const nightTheme = p.id === "night";
+      const dl = nightTheme ? MIDNIGHT : daylight;
+      env.setNight(nightTheme);
+      nightStars.visible = dl.phase === "night" && envId !== "space";
+      const { top, horizon } = env.sky(dl.sky, p.fog);
+      paintSky(top, horizon);
+      scene.fog = new THREE.Fog(horizon, 26, 55);
       ambient.color.setHex(p.ambient);
-      sun.color.setHex(lerpColor(p.sun, WARM_TINT, daylight.warm * 0.6));
-      ambient.intensity = p.ambientIntensity * daylight.ambient;
-      sun.intensity = p.sunIntensity * daylight.sun;
+      sun.color.setHex(lerpColor(p.sun, WARM_TINT, dl.warm * 0.6));
+      ambient.intensity = p.ambientIntensity * dl.ambient;
+      sun.intensity = p.sunIntensity * dl.sun;
       castFill.color.setHex(p.castFill);
       castFill.intensity = p.castFillIntensity;
       setOutlineColor(p.castOutline);
-      office.setSky(daylight.sky);
     }
     applyPalette(palette);
 
@@ -252,6 +309,7 @@ export function useOfficeScene(
       resize();
       const t = clock.getElapsedTime();
       office.update(t);
+      env.update?.(t);
       controls.update();
       renderer.render(scene, camera);
 
@@ -288,6 +346,15 @@ export function useOfficeScene(
         const p = PALETTES.find((x) => x.id === themeId);
         if (p && p.id !== palette.id) applyPalette(p);
       },
+      setScene(id) {
+        if (id === envId) return;
+        scene.remove(env.group);
+        env.dispose();
+        env = buildEnvironment(id);
+        envId = id;
+        scene.add(env.group);
+        applyPalette(palette);
+      },
       setDaylight(d) {
         daylight = d;
         applyPalette(palette);
@@ -305,6 +372,10 @@ export function useOfficeScene(
       canvas.removeEventListener("pointerup", onUp);
       controls.dispose();
       office.dispose();
+      skyTex.dispose();
+      env.dispose();
+      starGeo.dispose();
+      starMat.dispose();
       renderer.dispose();
       handle.current = null;
     };

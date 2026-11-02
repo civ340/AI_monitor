@@ -146,9 +146,10 @@ export default function TaskPanel({ agent, subAgents, onClose }: Props) {
               <dd>{fmtTokens(u.cacheReadTokens)}</dd>
               <dt>快取寫入</dt>
               <dd>{fmtTokens(u.cacheCreationTokens)}</dd>
-              <dt>估算成本</dt>
+              <dt>{u.costSource === "native" ? "成本" : "估算成本"}</dt>
               <dd>
                 {fmtUsd(u.costUsd)}
+                {u.costSource === "native" && <small>（Claude Code 原生值）</small>}
                 {u.costUsd === undefined && <small>（Codex 不估價）</small>}
               </dd>
               {u.model && (

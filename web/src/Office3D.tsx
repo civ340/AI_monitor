@@ -5,14 +5,19 @@ import { useOfficeScene, type BoardRect, type TagAnchor } from "./office3d/useOf
 import type { BoardData, Mood, Occupant } from "./scene3d/office";
 import { contextRatio } from "./logic/format";
 import { contextLevel } from "./logic/context";
+import { stateLabel } from "./logic/stateLabel";
 import { DAILY_BUDGET } from "./budget";
+import { todayUsage } from "./logic/budget";
 import { daylightAt, hourOf } from "./logic/daylight";
+import type { SceneId } from "./sceneList";
 import { layoutLabels, overlapRatio, rectOf, type LabelBox } from "./logic/labelLayout";
 import { nextIdleSince, shouldLounge } from "./logic/lounge";
 
 type Props = {
   agents: AgentState[];
   theme: string;
+  /** 場景 id（sceneList.ts） */
+  sceneId: SceneId;
   onSelect: (id: string) => void;
   /** TaskPanel 開著的那個 agent，名牌會展開 */
   selectedId: string | null;
@@ -20,24 +25,6 @@ type Props = {
   summary: TodaySummary | null;
   summaryFailed: boolean;
 };
-
-const STATE_LABEL: Record<AgentState["state"], string> = {
-  working: "工作中",
-  idle: "發呆中",
-  waiting: "等你回覆",
-  error: "出錯了",
-  offline: "下班了",
-};
-
-/** 名牌上的狀態文字：waiting 要分是等核准還是等下一步，卡住也要講 */
-function stateLabel(a: AgentState): string {
-  if (a.state === "error") return "出錯了";
-  if (a.state === "waiting") return a.waitingReason === "permission" ? "等你核准" : "等你回覆";
-  if (a.stalled) return "好像卡住了";
-  const lvl = contextLevel(a);
-  if (lvl !== "ok") return lvl === "full" ? "context 要爆了" : "context 快滿了";
-  return STATE_LABEL[a.state];
-}
 
 function moodOf(a: AgentState): Mood {
   if (a.state === "error") return "error";
@@ -94,7 +81,7 @@ function hexToInt(css: string): number {
  * 文字用 3D 畫會糊掉，而且 displayName / bubbleText 那些規則已經寫好了，
  * 沒必要為了塞進材質再實作一次。
  */
-export default function Office3D({ agents, theme, onSelect, selectedId, summary, summaryFailed }: Props) {
+export default function Office3D({ agents, theme, sceneId, onSelect, selectedId, summary, summaryFailed }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const tagRefs = useRef(new Map<string, HTMLDivElement>());
 
@@ -239,6 +226,10 @@ export default function Office3D({ agents, theme, onSelect, selectedId, summary,
     scene.current?.setTheme(theme);
   }, [theme, scene]);
 
+  useEffect(() => {
+    scene.current?.setScene(sceneId);
+  }, [sceneId, scene]);
+
   // 日夜循環：依真實本地時間，每分鐘重算一次；過渡是連續的所以不會突變
   useEffect(() => {
     const apply = (): void => {
@@ -252,8 +243,8 @@ export default function Office3D({ agents, theme, onSelect, selectedId, summary,
   // 白板：今日 token 與估算成本
   useEffect(() => {
     let data: BoardData;
-    if (summary?.usage) {
-      const u = summary.usage;
+    const u = todayUsage(summary);
+    if (u) {
       data = {
         state: "ok",
         input: u.inputTokens ?? 0,

@@ -54,16 +54,18 @@
 body {
   margin: 0;
   min-height: 100vh;
-  padding: 28px 18px 48px;
+  padding: 16px 20px 18px;
   font-family: "Nunito", system-ui, sans-serif;
   color: var(--ink);
   background: linear-gradient(160deg, var(--wall) 0%, var(--wall-2) 100%);
   transition: background 0.4s ease, color 0.3s ease;
 }
 
+/* 撐滿瀏覽器視窗：寬度不設上限，3D 區吃掉 header／佇列以外的剩餘高度（最少 420px，視窗太矮就捲動） */
 .shell {
-  max-width: 980px;
-  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - 34px);
 }
 
 /* ---------- header ---------- */
@@ -115,44 +117,112 @@ h1 {
   color: #b8453c;
 }
 
-.themes {
+/* 工具列：按用途分組（提醒／檢視），每組是一條膠囊，組內按鈕無外框；主題與場景收進「外觀」下拉 */
+.toolgroup {
   display: flex;
-  gap: 6px;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 2px solid var(--line);
 }
-.themes button {
+.tool {
   font-family: "Baloo 2", cursive;
   font-size: 0.82rem;
   cursor: pointer;
-  border: 2px solid var(--line);
-  background: var(--panel);
+  border: 2px solid transparent;
+  background: transparent;
   color: var(--ink);
-  padding: 5px 12px;
+  padding: 3px 11px;
   border-radius: 999px;
-  transition: transform 0.15s, box-shadow 0.15s, border-color 0.15s;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
 }
-.themes button:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 6px 14px var(--shadow);
+.tool:hover {
+  background: var(--line);
 }
-.themes button:disabled {
+.tool:focus-visible {
+  outline: 3px solid #5aa9ff;
+  outline-offset: 1px;
+}
+.tool:disabled {
   opacity: 0.55;
   cursor: not-allowed;
-  transform: none;
-  box-shadow: none;
+  background: transparent;
 }
-.themes button[aria-pressed="true"] {
+.tool[aria-pressed="true"] {
   border-color: #ff8a6b;
-  box-shadow: 0 0 0 3px rgba(255, 138, 107, 0.25);
+  box-shadow: 0 0 0 3px rgba(255, 138, 107, 0.2);
+}
+
+.appearance {
+  position: relative;
+}
+.appearance > .tool {
+  background: var(--panel);
+  border-color: var(--line);
+  padding: 5px 14px;
+}
+.appearance > .tool[aria-expanded="true"] {
+  border-color: #ff8a6b;
+}
+.caret {
+  font-size: 0.7em;
+  opacity: 0.7;
+}
+.appearance-panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 30;
+  width: 300px;
+  padding: 12px 14px 14px;
+  border-radius: 16px;
+  background: var(--panel);
+  border: 2px solid var(--line);
+  box-shadow: 0 16px 36px var(--shadow);
+}
+.appearance-title {
+  margin: 4px 2px 6px;
+  font-size: 0.74rem;
+  font-weight: 800;
+  opacity: 0.65;
+}
+.appearance-title + .appearance-grid {
+  margin-bottom: 8px;
+}
+.appearance-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.appearance-grid .tool {
+  border-color: var(--line);
+}
+.appearance-grid .tool[aria-pressed="true"] {
+  border-color: #ff8a6b;
 }
 
 /* ---------- 房間 ---------- */
 .stage {
   position: relative;
-  height: 520px;
+  flex: 1 0 420px;
   border-radius: var(--radius);
   overflow: hidden;
   box-shadow: 0 20px 44px var(--shadow), inset 0 0 0 3px rgba(255, 255, 255, 0.22);
 }
+
+/* 全螢幕：shell 撐滿視窗，3D 區吃掉剩下的高度；打開時間軸抽屜時改成可捲動，房間最少留 420px */
+.shell:fullscreen {
+  max-width: none;
+  height: 100vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px;
+  background: linear-gradient(160deg, var(--wall) 0%, var(--wall-2) 100%);
+}
+
 
 /* canvas 與名牌疊在一起：3D 畫房間與角色，文字一律留在 HTML 這層才不會糊 */
 .office3d {
@@ -435,7 +505,7 @@ h1 {
 
 @media (max-width: 640px) {
   .stage {
-    height: 380px;
+    flex-basis: 380px;
   }
   /* 手機上完整卡片只留名字與狀態 */
   .tag[data-full="1"] .tag-detail,
@@ -786,4 +856,362 @@ h1 {
   .tl-label {
     flex-basis: 80px;
   }
+}
+
+/* ---------- 等你處理佇列 ---------- */
+.waitq {
+  margin: 0 0 14px;
+  padding: 8px 12px 10px;
+  border-radius: 16px;
+  background: var(--panel);
+  border: 2px solid var(--line);
+  box-shadow: 0 6px 16px var(--shadow);
+}
+.waitq-title {
+  margin: 0 0 6px;
+  font-family: "Baloo 2", cursive;
+  font-size: 0.82rem;
+  color: var(--ink-soft);
+}
+.waitq ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.waitq-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 4px 12px 4px 10px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, var(--ac) 55%, var(--line));
+  background: color-mix(in srgb, var(--tint) 35%, var(--panel));
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+.waitq-item:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 10px var(--shadow);
+}
+.waitq-item:focus-visible,
+.mini-row:focus-visible,
+.mini-btn:focus-visible {
+  outline: 3px solid #5aa9ff;
+  outline-offset: 2px;
+}
+.waitq-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ac);
+}
+.waitq-proj {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-soft);
+}
+.waitq-reason {
+  white-space: nowrap;
+  font-weight: 700;
+  color: #2e6fba;
+}
+.waitq-item[data-reason="permission"] .waitq-reason {
+  color: #c4361a;
+}
+:root[data-theme="night"] .waitq-reason {
+  color: #8ec1ff;
+}
+:root[data-theme="night"] .waitq-item[data-reason="permission"] .waitq-reason {
+  color: #ff9a82;
+}
+.waitq-time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+}
+/* 等超過門檻：紅框、粗字、輕微呼吸 */
+.waitq-item[data-long="1"] {
+  border-color: #ff5a3c;
+  background: color-mix(in srgb, #ff5a3c 16%, var(--panel));
+  animation: attn 1.4s ease-in-out infinite;
+}
+.waitq-item[data-long="1"] .waitq-time {
+  color: #d03a2c;
+  font-weight: 800;
+}
+:root[data-theme="night"] .waitq-item[data-long="1"] .waitq-time {
+  color: #ff9a82;
+}
+
+/* ---------- 迷你模式 ---------- */
+body:has(.mini) {
+  padding: 10px;
+  min-height: 0;
+}
+.mini {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 420px;
+  margin: 0 auto;
+}
+.mini .waitq {
+  margin: 0;
+}
+.mini-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.mini-cost {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
+  font-size: 0.78rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.mini-cost[data-level="warn"] {
+  color: #b9770e;
+}
+.mini-cost[data-level="over"] {
+  color: #d03a2c;
+}
+.mini-btn {
+  font-family: "Baloo 2", cursive;
+  font-size: 0.78rem;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 2px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mini-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.mini-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 12px;
+  border-radius: 12px;
+  border: 2px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.82rem;
+  text-align: left;
+  cursor: pointer;
+}
+.mini-row[data-state="offline"] {
+  opacity: 0.6;
+}
+.mini-row b {
+  white-space: nowrap;
+}
+.mini-state {
+  margin-left: auto;
+  white-space: nowrap;
+  font-weight: 700;
+  color: var(--ink-soft);
+}
+.mini-row[data-state="waiting"] .mini-state {
+  color: #2e6fba;
+}
+.mini-row[data-state="error"] .mini-state {
+  color: #b8453c;
+}
+:root[data-theme="night"] .mini-row[data-state="waiting"] .mini-state {
+  color: #8ec1ff;
+}
+.mini-empty {
+  margin: 12px 0;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--ink-soft);
+}
+
+/* ---------- 抽屜分頁／歷史統計／報告按鈕 ---------- */
+.drawer-tabs {
+  display: flex;
+  gap: 4px;
+}
+.drawer-tabs button {
+  padding: 3px 12px;
+  border: 2px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.drawer-tabs button.on {
+  background: color-mix(in srgb, var(--line) 70%, transparent);
+  color: var(--ink);
+}
+.drawer-btn {
+  padding: 3px 10px;
+  border: 2px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.drawer-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.dv-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin: 12px 0 8px;
+  font-size: 0.72rem;
+  color: var(--ink-soft);
+}
+.dv-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 5px;
+  border-radius: 3px;
+}
+.dv-work {
+  background: #4bb8a9;
+}
+.dv-wait {
+  background: #ffb020;
+}
+.dv-chart {
+  display: flex;
+  gap: 8px;
+}
+.dv-y {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 120px;
+  font-size: 0.64rem;
+  color: var(--ink-soft);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.dv-plot {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.dv-grid {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--line);
+  opacity: 0.7;
+  pointer-events: none;
+}
+.dv-cols {
+  display: flex;
+  gap: 4px;
+  height: 120px;
+  border-bottom: 2px solid var(--line);
+}
+.dv-col {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-width: 0;
+}
+.dv-stack {
+  display: flex;
+  flex: 1;
+  flex-direction: column-reverse;
+  gap: 2px;
+}
+.dv-stack span {
+  display: block;
+  min-height: 2px;
+}
+.dv-stack span:last-child {
+  border-radius: 4px 4px 0 0;
+}
+.dv-col small {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  margin-top: 4px;
+  transform: translateX(-50%);
+  font-size: 0.62rem;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+.dv-col small.dv-hide {
+  display: none;
+}
+.dv-tablewrap {
+  max-height: 220px;
+  margin-top: 26px;
+  overflow: auto;
+}
+.dv-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+}
+.dv-table th,
+.dv-table td {
+  padding: 3px 8px;
+  text-align: right;
+}
+.dv-table th:first-child,
+.dv-table td:first-child {
+  text-align: left;
+}
+.dv-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  color: var(--ink-soft);
+  font-weight: 700;
+}
+.dv-table tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--line) 30%, transparent);
+}
+.dv-table tfoot th {
+  position: sticky;
+  bottom: 0;
+  background: var(--panel);
+  border-top: 2px solid var(--line);
+}
+.dv-table td small {
+  color: var(--ink-soft);
 }

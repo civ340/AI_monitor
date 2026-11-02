@@ -8,6 +8,29 @@ import { budgetLevel, dailyBudget, localDateKey, parseBudgetAlert, shouldAlertBu
 import { bubbleText } from "../web/src/agentStyle";
 import { cwdKey, layoutDesks } from "../web/src/logic/deskLayout";
 import { daylightAt, lerpColor, phaseOf } from "../web/src/logic/daylight";
+import { WAIT_REMIND_MS, fmtWaited, isLongWait, remindersDue, waitReasonLabel, waitingQueue } from "../web/src/logic/waitQueue";
+import {
+  CLAIM_PREFIX,
+  CLAIM_TAKEOVER_MS,
+  CLAIM_TTL_MS,
+  HIDDEN_CLAIM_DELAY_MS,
+  WIN_PREFIX,
+  WIN_STALE_MS,
+  alertKey,
+  budgetKey,
+  channelsFor,
+  claimConfirmed,
+  claimDecision,
+  claimDelayMs,
+  claimStorageKey,
+  expiredClaimKeys,
+  expiredWinKeys,
+  flagFromStorage,
+  othersVisible,
+  parseClaim,
+  shouldDropOwnClaim,
+  winStorageKey,
+} from "../web/src/logic/alertClaim";
 import { nextIdleSince, shouldLounge } from "../web/src/logic/lounge";
 
 function agent(p: Partial<AgentState>): AgentState {
@@ -365,5 +388,198 @@ describe("每日預算", () => {
   });
   it("本地日期 key", () => {
     expect(localDateKey(new Date(2026, 0, 5, 23, 59))).toBe("2026-01-05");
+  });
+});
+
+describe("等你處理佇列", () => {
+  const MIN = 60_000;
+  const w = (id: string, since: number, p: Partial<AgentState> = {}): AgentState =>
+    agent({ id, state: "waiting", stateSince: since, ...p });
+
+  it("只收 waiting，等最久的在前；缺 stateSince 退回 updatedAt", () => {
+    const list = [
+      w("claude:b", 2000),
+      agent({ id: "claude:x", state: "working" }),
+      w("claude:a", 1000),
+      agent({ id: "claude:c", state: "waiting", updatedAt: 500 }),
+    ];
+    expect(waitingQueue(list).map((a) => a.id)).toEqual(["claude:c", "claude:a", "claude:b"]);
+    expect(waitingQueue([agent({})])).toEqual([]);
+  });
+  it("5 分鐘門檻邊界", () => {
+    const a = w("claude:a", 0);
+    expect(isLongWait(a, WAIT_REMIND_MS - 1)).toBe(false);
+    expect(isLongWait(a, WAIT_REMIND_MS)).toBe(true);
+    expect(isLongWait(a, -5)).toBe(false);
+  });
+  it("文字", () => {
+    expect(fmtWaited(w("claude:a", 0), 3 * MIN + 5000)).toBe("3 分");
+    expect(waitReasonLabel(w("claude:a", 0, { waitingReason: "permission" }))).toBe("等你核准");
+    expect(waitReasonLabel(w("claude:a", 0))).toBe("等你回覆");
+  });
+  it("滿門檻提醒一次，之後不再重複", () => {
+    const a = w("claude:a", 0);
+    let r = remindersDue([a], 4 * MIN, new Set());
+    expect(r.due).toEqual([]);
+    r = remindersDue([a], 5 * MIN, r.handled);
+    expect(r.due.map((x) => x.id)).toEqual(["claude:a"]);
+    r = remindersDue([a], 20 * MIN, r.handled);
+    expect(r.due).toEqual([]);
+  });
+  it("載入時已超時的回合不提醒，但之後新回合會", () => {
+    const old = w("claude:a", 0);
+    let r = remindersDue([old], 30 * MIN, new Set(), true);
+    expect(r.due).toEqual([]);
+    r = remindersDue([old], 31 * MIN, r.handled);
+    expect(r.due).toEqual([]);
+    // 離開 waiting 後 handled 被清掉；新回合滿 5 分鐘再提醒
+    r = remindersDue([agent({ id: "claude:a", state: "working" })], 32 * MIN, r.handled);
+    expect(r.handled.size).toBe(0);
+    const again = w("claude:a", 33 * MIN);
+    r = remindersDue([again], 38 * MIN, r.handled);
+    expect(r.due.length).toBe(1);
+  });
+  it("缺 stateSince 的 agent 不提醒（updatedAt 會一直變），但仍在佇列裡", () => {
+    const noSince = agent({ id: "claude:n", state: "waiting", updatedAt: 0 });
+    expect(waitingQueue([noSince]).length).toBe(1);
+    let r = remindersDue([noSince], 20 * MIN, new Set());
+    expect(r.due).toEqual([]);
+    expect(r.handled.size).toBe(0);
+    r = remindersDue([{ ...noSince, updatedAt: 21 * MIN }], 30 * MIN, r.handled);
+    expect(r.due).toEqual([]);
+  });
+  it("離開 waiting 的不提醒；baseline 時未超時的回合之後仍會提醒", () => {
+    const a = w("claude:a", 10 * MIN);
+    let r = remindersDue([a], 11 * MIN, new Set(), true);
+    r = remindersDue([a], 15 * MIN, r.handled);
+    expect(r.due.length).toBe(1);
+    expect(remindersDue([agent({ id: "claude:a", state: "idle" })], 99 * MIN, new Set()).due).toEqual([]);
+  });
+});
+
+describe("多視窗逐則認領", () => {
+  const A = "winA";
+  const B = "winB";
+  const claim = (by: string, ts: number, done?: boolean) => (done ? { by, ts, done } : { by, ts });
+
+  it("兩個視窗對同一次轉換算出同一個 key（不依賴現在時間）", () => {
+    const ag = agent({ id: "claude:a", state: "waiting", stateSince: 5000, waitingReason: "permission" });
+    const copy = JSON.parse(JSON.stringify(ag));
+    expect(alertKey("permission", ag)).toBe(alertKey("permission", copy));
+    expect(alertKey("permission", ag)).not.toBe(alertKey("input", ag));
+    expect(alertKey("input", ag)).not.toBe(alertKey("input", { ...ag, stateSince: 9000 }));
+    expect(alertKey("reminder", ag)).toBe(alertKey("reminder", copy));
+    expect(alertKey("context", ag)).toBe(alertKey("context", copy));
+    expect(budgetKey("2026-10-12")).toBe("budget:2026-10-12");
+    expect(claimStorageKey("k", "sound")).toBe(`${CLAIM_PREFIX}k:sound`);
+  });
+  it("context 不同等級是不同 key", () => {
+    const high = agent({ id: "c", state: "working", stateSince: 1, usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, contextTokens: 85, contextLimit: 100 } });
+    const full = agent({ id: "c", state: "working", stateSince: 1, usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, contextTokens: 97, contextLimit: 100 } });
+    expect(alertKey("context", high)).toContain(":high:");
+    expect(alertKey("context", full)).toContain(":full:");
+  });
+  it("沒紀錄／壞紀錄／過期 → 可認領；別人 done 且未過期 → 放棄；自己 → 可寫", () => {
+    expect(claimDecision(null, 1000, A)).toBe("write");
+    expect(parseClaim("oops")).toBeNull();
+    expect(parseClaim('{"by":1,"ts":2}')).toBeNull();
+    expect(claimDecision(claim(B, 1000, true), 1000 + CLAIM_TTL_MS, A)).toBe("skip");
+    expect(claimDecision(claim(B, 1000, true), 1001 + CLAIM_TTL_MS, A)).toBe("write");
+    expect(claimDecision(claim(B, 1000 + 10 * CLAIM_TTL_MS), 1000, A)).toBe("write");
+    expect(claimDecision(claim(A, 1000), 2000, A)).toBe("write");
+  });
+  it("done 旗標會被解析並保留；done 的認領不會被接手", () => {
+    expect(parseClaim('{"by":"x","ts":5,"done":true}')).toEqual({ by: "x", ts: 5, done: true });
+    expect(parseClaim('{"by":"x","ts":5,"done":"yes"}')).toEqual({ by: "x", ts: 5 });
+    expect(claimDecision(claim(B, 1000, true), 1000 + CLAIM_TAKEOVER_MS * 100, A)).toBe("skip");
+  });
+  it("別人剛認領還沒 done → 等；超過接手門檻仍沒 done → 接手", () => {
+    expect(claimDecision(claim(B, 1000), 1000, A)).toBe("wait");
+    expect(claimDecision(claim(B, 1000), 1000 + CLAIM_TAKEOVER_MS - 1, A)).toBe("wait");
+    expect(claimDecision(claim(B, 1000), 1000 + CLAIM_TAKEOVER_MS, A)).toBe("write");
+  });
+  it("接手期間原認領者做完（done）→ 重讀變 skip，不重複；沒做完 → 接手並寫入，原認領者讀回失敗", () => {
+    // B 認領後沒動靜；A 在寬限期內重讀，B 已 done
+    expect(claimDecision(claim(B, 1000), 1100, A)).toBe("wait");
+    expect(claimDecision(claim(B, 1000, true), 2900, A)).toBe("skip");
+    // B 死了：A 接手，之後 B（若復活）讀回的是 A 的紀錄，不會輸出
+    expect(claimDecision(claim(B, 1000), 1000 + CLAIM_TAKEOVER_MS + 10, A)).toBe("write");
+    const afterTakeover = claim(A, 1000 + CLAIM_TAKEOVER_MS + 10);
+    expect(claimConfirmed(afterTakeover, B)).toBe(false);
+    expect(claimConfirmed(afterTakeover, A)).toBe(true);
+    // A 接手後，第三個視窗看到 A 的未完成認領 → 等，而不是搶
+    expect(claimDecision(afterTakeover, 1000 + CLAIM_TAKEOVER_MS + 20, "winC")).toBe("wait");
+  });
+  it("關閉視窗只丟掉自己未完成的認領", () => {
+    expect(shouldDropOwnClaim(claim(A, 1), A)).toBe(true);
+    expect(shouldDropOwnClaim(claim(A, 1, true), A)).toBe(false);
+    expect(shouldDropOwnClaim(claim(B, 1), A)).toBe(false);
+    expect(shouldDropOwnClaim(null, A)).toBe(false);
+  });
+  it("背景延遲：只有自己在背景而且別的視窗可見時才讓位", () => {
+    const now = 100_000;
+    const win = (id: string, visible: boolean, ts: number) => ({
+      key: winStorageKey(id),
+      raw: JSON.stringify({ visible, ts }),
+    });
+    expect(claimDelayMs(true, true)).toBe(HIDDEN_CLAIM_DELAY_MS);
+    expect(claimDelayMs(true, false)).toBe(0);
+    expect(claimDelayMs(false, true)).toBe(0);
+    expect(othersVisible([win(B, true, now - 1000)], A, now)).toBe(true);
+    expect(othersVisible([win(B, false, now - 1000)], A, now)).toBe(false);
+    expect(othersVisible([win(B, true, now - WIN_STALE_MS - 1)], A, now)).toBe(false); // 心跳過期
+    expect(othersVisible([win(A, true, now)], A, now)).toBe(false); // 自己不算
+    expect(othersVisible([{ key: winStorageKey(B), raw: "x" }, { key: "aim.sound", raw: "1" }], A, now)).toBe(false);
+    expect(othersVisible([], A, now)).toBe(false);
+  });
+  it("清掉壞掉或很久沒心跳的 aim.win 紀錄", () => {
+    const now = 10 * CLAIM_TTL_MS;
+    const keys = expiredWinKeys(
+      [
+        { key: `${WIN_PREFIX}old`, raw: JSON.stringify({ visible: true, ts: now - CLAIM_TTL_MS - 1 }) },
+        { key: `${WIN_PREFIX}ok`, raw: JSON.stringify({ visible: false, ts: now - 1000 }) },
+        { key: `${WIN_PREFIX}bad`, raw: "{" },
+        { key: "aim.sound", raw: "0" },
+      ],
+      now,
+    );
+    expect(keys.sort()).toEqual([`${WIN_PREFIX}bad`, `${WIN_PREFIX}old`]);
+  });
+  it("同時認領：兩邊都讀到空而寫入，後寫的贏，讀回確認時恰好一個為真", () => {
+    expect(claimDecision(null, 0, A)).toBe("write");
+    expect(claimDecision(null, 0, B)).toBe("write");
+    const stored = claim(B, 1); // B 後寫
+    expect(claimConfirmed(stored, A)).toBe(false);
+    expect(claimConfirmed(stored, B)).toBe(true);
+    // 先寫的先被看到：後來的讀到就直接放棄，根本不寫
+    expect(claimDecision(claim(A, 1, true), 50, B)).toBe("skip");
+  });
+  it("清掉過期與壞掉的認領紀錄，其他 key 不動", () => {
+    const now = 10 * CLAIM_TTL_MS;
+    const keys = expiredClaimKeys(
+      [
+        { key: `${CLAIM_PREFIX}old`, raw: JSON.stringify(claim(A, now - CLAIM_TTL_MS - 1)) },
+        { key: `${CLAIM_PREFIX}fresh`, raw: JSON.stringify(claim(A, now - 1000)) },
+        { key: `${CLAIM_PREFIX}bad`, raw: "x" },
+        { key: "aim.sound", raw: "0" },
+      ],
+      now,
+    );
+    expect(keys.sort()).toEqual([`${CLAIM_PREFIX}bad`, `${CLAIM_PREFIX}old`]);
+  });
+  it("不能出聲的視窗不認領 sound；通知看開關與當下權限", () => {
+    const base = { soundOn: true, audioRunning: true, notifyOn: true, permission: "granted" };
+    expect(channelsFor(base)).toEqual(["sound", "notify"]);
+    expect(channelsFor({ ...base, audioRunning: false })).toEqual(["notify"]);
+    expect(channelsFor({ ...base, soundOn: false })).toEqual(["notify"]);
+    expect(channelsFor({ ...base, permission: "default" })).toEqual(["sound"]);
+    expect(channelsFor({ ...base, notifyOn: false, audioRunning: false })).toEqual([]);
+  });
+  it("設定同步：storage 事件更新開關，其他 key 不動，被清掉回預設", () => {
+    expect(flagFromStorage({ key: "aim.sound", newValue: "0" }, "aim.sound", true)).toBe(false);
+    expect(flagFromStorage({ key: "aim.sound", newValue: "1" }, "aim.sound", false)).toBe(true);
+    expect(flagFromStorage({ key: "aim.notify", newValue: "0" }, "aim.sound", true)).toBeUndefined();
+    expect(flagFromStorage({ key: "aim.sound", newValue: null }, "aim.sound", true)).toBe(true);
+    expect(flagFromStorage({ key: null, newValue: null }, "aim.sound", true)).toBe(true);
   });
 });

@@ -27,6 +27,8 @@ export type ScenePalette = {
   castFillIntensity: number;
   /** 角色的輪廓線顏色。要跟背景拉開對比，不然剪影會糊掉 */
   castOutline: number;
+  /** 室內燈（桌燈、吊燈、地板光暈）亮度 0～1。白天 0：燈具還在，只是不亮 */
+  lamps: number;
 };
 
 export const PALETTES: ScenePalette[] = [
@@ -51,6 +53,7 @@ export const PALETTES: ScenePalette[] = [
     castFill: 0xfff4e8,
     castFillIntensity: 0.25,
     castOutline: 0x4a3340,
+    lamps: 0,
   },
   {
     id: "night",
@@ -69,12 +72,14 @@ export const PALETTES: ScenePalette[] = [
     sun: 0x9fb4ff,
     sunIntensity: 0.9,
     windowGlow: 0x2b3766,
-    // 夜班要靠這盞把人從背景裡拉出來，所以下得比日間重得多
+    // 夜班要靠這盞把人從背景裡拉出來，所以下得比日間重；但太重人會像在發光、跟暗下來的場景脫節
     // 偏藍會把暖色的衣服洗成灰褐色，accent 就認不出來了 —— 只留一點點冷調呼應房間
     castFill: 0xeceeff,
-    castFillIntensity: 3.1,
+    castFillIntensity: 2.2,
     // 比夜間的牆(0x34324d)亮一階，剪影才切得出來
     castOutline: 0x9c96c8,
+    // 夜班開燈：暖色的桌燈與吊燈，跟冷色的夜空拉開
+    lamps: 1,
   },
   {
     id: "mint",
@@ -96,6 +101,7 @@ export const PALETTES: ScenePalette[] = [
     castFill: 0xf4fffa,
     castFillIntensity: 0.3,
     castOutline: 0x3f5a50,
+    lamps: 0,
   },
 ];
 

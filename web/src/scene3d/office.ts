@@ -67,8 +67,6 @@ export type Office = {
   update: (elapsed: number) => void;
   /** 更新白板上的今日用量 */
   setBoard: (data: BoardData) => void;
-  /** 窗外天空色（日夜循環）；null＝回到主題原色 */
-  setSky: (hex: number | null) => void;
   applyPalette: (p: ScenePalette) => void;
   /** 換角色長相；下一次 setOccupants 生效 */
   setFactory: (make: CharacterFactory) => void;
@@ -94,15 +92,19 @@ export const CAST_LAYER = 1;
 
 const ROOM_W = 14;
 const ROOM_D = 10;
-const WALL_H = 5;
+const BOARD_SCALE = 1.3;
+const BOARD_Y = 3.4;
+/** 室內燈的暖色（鎢絲燈泡）；跟夜空的冷藍色拉開 */
+const LAMP_COLOR = 0xffc27a;
+/** 吊燈高度：在人頭上方、白板中段以下，鏡頭看得到燈罩 */
+const PENDANT_Y = 3.6;
+const PENDANT_INTENSITY = 9;
 
 export function buildOffice(palette: ScenePalette): Office {
   const root = new THREE.Group();
 
   // 換主題時只改材質顏色，不重建幾何 —— 重建會讓相機視角與動畫相位整個重來
   const mats = {
-    wall: new THREE.MeshStandardMaterial({ color: palette.wall, roughness: 0.95 }),
-    wallSide: new THREE.MeshStandardMaterial({ color: palette.wallSide, roughness: 0.95 }),
     floor: new THREE.MeshStandardMaterial({ color: palette.floor, roughness: 0.85 }),
     rug: new THREE.MeshStandardMaterial({ color: palette.rug, roughness: 1 }),
     desk: new THREE.MeshStandardMaterial({ color: palette.desk, roughness: 0.7 }),
@@ -113,59 +115,38 @@ export function buildOffice(palette: ScenePalette): Office {
       emissiveIntensity: palette.screenGlow,
       roughness: 0.3,
     }),
-    windowGlass: new THREE.MeshStandardMaterial({
-      color: palette.windowGlow,
-      emissive: new THREE.Color(palette.windowGlow),
-      emissiveIntensity: 0.8,
-      roughness: 0.1,
-    }),
     leaf: new THREE.MeshStandardMaterial({ color: 0x6bbf7a, roughness: 0.8 }),
     pot: new THREE.MeshStandardMaterial({ color: 0xd98b6b, roughness: 0.8 }),
     face: new THREE.MeshStandardMaterial({ color: 0xfffaf5, roughness: 0.6 }),
     ink: new THREE.MeshStandardMaterial({ color: 0x4a3b34, roughness: 0.5 }),
+    // 燈泡與燈罩內側：夜裡自發光，白天就是普通的米色燈罩
+    lampBulb: new THREE.MeshStandardMaterial({ color: 0xffe9c4, emissive: new THREE.Color(LAMP_COLOR), emissiveIntensity: 0, roughness: 0.4 }),
   };
+  // 桌前地板的暖色光暈：一張放射漸層貼圖、加法混色。不用真的燈 —— 每張桌一盞點光源的話，
+  // 人數一變光源數就變，three 會重新編譯所有材質的 shader，畫面會卡一下
+  const poolTex = makePoolTexture();
+  const poolMat = new THREE.MeshBasicMaterial({
+    map: poolTex,
+    color: LAMP_COLOR,
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
   // 螢幕的呼吸光要在「主題定義的亮度」上下擺動，所以基準值得存起來
   mats.screen.userData.baseGlow = palette.screenGlow;
 
-  // ---------- 房間 ----------
+  // ---------- 地板 ----------
+  // 沒有牆：開放式的一塊地板浮在天空漸層前（背景由 useOfficeScene 畫），視角怎麼轉都不會被牆擋住
   const floor = new THREE.Mesh(new THREE.BoxGeometry(ROOM_W, 0.3, ROOM_D), mats.floor);
   floor.position.y = -0.15;
   floor.receiveShadow = true;
   root.add(floor);
 
-  const backWall = new THREE.Mesh(new THREE.BoxGeometry(ROOM_W, WALL_H, 0.3), mats.wall);
-  backWall.position.set(0, WALL_H / 2, -ROOM_D / 2);
-  backWall.receiveShadow = true;
-  root.add(backWall);
-
-  const sideWall = new THREE.Mesh(new THREE.BoxGeometry(0.3, WALL_H, ROOM_D), mats.wallSide);
-  sideWall.position.set(-ROOM_W / 2, WALL_H / 2, 0);
-  sideWall.receiveShadow = true;
-  root.add(sideWall);
-
   const rug = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.2, 0.04, 48), mats.rug);
   rug.position.set(1, 0.02, 1.8);
   rug.receiveShadow = true;
   root.add(rug);
-
-  // 窗戶：夜間主題時它是牆上唯一的暖色，房間才不會全黑一片
-  const windowGroup = new THREE.Group();
-  const glass = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 2.2), mats.windowGlass);
-  const frameMat = mats.metal;
-  windowGroup.add(glass);
-  for (const [w, h, x, y] of [
-    [3.7, 0.16, 0, 1.18],
-    [3.7, 0.16, 0, -1.18],
-    [0.16, 2.5, -1.77, 0],
-    [0.16, 2.5, 1.77, 0],
-    [0.1, 2.2, 0, 0],
-  ] as const) {
-    const bar = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.12), frameMat);
-    bar.position.set(x, y, 0.02);
-    windowGroup.add(bar);
-  }
-  windowGroup.position.set(-3.4, 2.9, -ROOM_D / 2 + 0.17);
-  root.add(windowGroup);
 
   // ---------- 工位 ----------
   // 桌子與人都是現場依人數長出來的：線上幾個 agent 就幾張桌子。
@@ -287,7 +268,7 @@ export function buildOffice(palette: ScenePalette): Office {
       let desk: THREE.Group | null = null;
       let chair: THREE.Group | null = null;
       if (o.resident) {
-        desk = buildDesk(mats);
+        desk = buildDesk(mats, poolMat);
         crew.add(desk);
         chair = buildChair(mats, accentMat);
         crew.add(chair);
@@ -621,19 +602,45 @@ export function buildOffice(palette: ScenePalette): Office {
   lounge.group.position.set(LOUNGE_X, 0, LOUNGE_Z);
   root.add(lounge.group);
 
-  // 白板：今日 token 與估算成本，貼在後牆右側
-  const board = buildBoard();
-  board.group.position.set(3.7, 3.3, -ROOM_D / 2 + 0.2);
+  // 白板：今日 token 與成本，立在地板後緣右側（沒有牆可貼，所以 buildBoard 自帶支架）
+  const board = buildBoard(BOARD_Y / BOARD_SCALE);
+  // 放大 1.3 倍讓字看得清楚；中心往右上挪，下緣才不會壓到桌上的螢幕（boardCorners 走 matrixWorld，會跟著縮放）
+  board.group.scale.setScalar(BOARD_SCALE);
+  board.group.position.set(3.9, BOARD_Y, -ROOM_D / 2 + 0.2);
   root.add(board.group);
 
-  /** 天空色覆寫：日夜循環要蓋過主題的窗光；null＝回到主題原色 */
-  let skyOverride: number | null = null;
-  let themeWindow = palette.windowGlow;
-  function paintWindow(): void {
-    const c = skyOverride ?? themeWindow;
-    mats.windowGlass.color.setHex(c);
-    mats.windowGlass.emissive.setHex(c);
+  // 吊燈：辦公區上方三盞、茶水間一盞，是真的點光源（數量固定，見 poolMat 的說明）。
+  // 沒有天花板，吊線往上延伸到畫面外
+  const pendants: THREE.PointLight[] = [];
+  const pendantGroups: THREE.Group[] = [];
+  for (const [x, z] of [[-4.6, -1.6], [0, -1.6], [4.6, -1.6], [LOUNGE_X, LOUNGE_Z + 0.4]] as const) {
+    const g = new THREE.Group();
+    const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 3, 6), mats.ink);
+    cord.position.y = 1.5;
+    g.add(cord);
+    const hood = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.34, 20, 1, true), mats.metal);
+    g.add(hood);
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 8), mats.lampBulb);
+    bulb.position.y = -0.12;
+    g.add(bulb);
+    const light = new THREE.PointLight(LAMP_COLOR, 0, 9, 1.6);
+    light.position.y = -0.3;
+    g.add(light);
+    pendants.push(light);
+    pendantGroups.push(g);
+    g.position.set(x, PENDANT_Y, z);
+    root.add(g);
   }
+  /** 0～1，夜班 1；換主題時更新 */
+  function setLamps(level: number): void {
+    mats.lampBulb.emissiveIntensity = 2.4 * level;
+    poolMat.opacity = 0.32 * level;
+    for (const l of pendants) l.intensity = PENDANT_INTENSITY * level;
+    // 白天收起吊燈：開放場景裡從天空垂下來的燈很突兀。只藏外觀，光源留在場景裡（強度 0），
+    // 光源數量不變，換主題時才不會觸發材質重新編譯
+    for (const g of pendantGroups) for (const c of g.children) if (!(c instanceof THREE.Light)) c.visible = level > 0;
+  }
+  setLamps(palette.lamps);
 
   return {
     root,
@@ -649,10 +656,6 @@ export function buildOffice(palette: ScenePalette): Office {
       );
     },
     setBoard: (d) => board.draw(d),
-    setSky(hex) {
-      skyOverride = hex;
-      paintWindow();
-    },
     update(t) {
       const dt = Math.min(0.1, Math.max(0, t - lastT));
       lastT = t;
@@ -676,10 +679,10 @@ export function buildOffice(palette: ScenePalette): Office {
         if (mesh.isMesh) mesh.geometry.dispose();
       });
       for (const m of Object.values(mats)) m.dispose();
+      poolMat.dispose();
+      poolTex.dispose();
     },
     applyPalette(p) {
-      mats.wall.color.setHex(p.wall);
-      mats.wallSide.color.setHex(p.wallSide);
       mats.floor.color.setHex(p.floor);
       mats.rug.color.setHex(p.rug);
       mats.desk.color.setHex(p.desk);
@@ -687,8 +690,7 @@ export function buildOffice(palette: ScenePalette): Office {
       mats.screen.color.setHex(p.screen);
       mats.screen.emissive.setHex(p.screen);
       mats.screen.userData.baseGlow = p.screenGlow;
-      themeWindow = p.windowGlow;
-      paintWindow();
+      setLamps(p.lamps);
     },
   };
 }
@@ -1006,8 +1008,9 @@ function buildLounge(): { group: THREE.Group; dispose: () => void } {
   };
 }
 
-/** 白板：CanvasTexture 畫今日 token 與估算成本，draw() 可重複呼叫 */
-function buildBoard(): { group: THREE.Group; draw: (d: BoardData) => void; dispose: () => void } {
+/** 白板：CanvasTexture 畫今日 token 與成本，draw() 可重複呼叫 */
+/** standHeight：白板中心離地多高（白板自己的座標單位），支架從板子下緣一路撐到地面 */
+function buildBoard(standHeight: number): { group: THREE.Group; draw: (d: BoardData) => void; dispose: () => void } {
   const group = new THREE.Group();
   const W = 768;
   const H = 440;
@@ -1032,6 +1035,18 @@ function buildBoard(): { group: THREE.Group; draw: (d: BoardData) => void; dispo
   const tray = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.07, 0.16), frameMat);
   tray.position.set(0, -1.14, 0.1);
   group.add(tray);
+  // 支架：兩根腳從板子下緣撐到地面，底下加橫向腳座才站得穩
+  const legLen = standHeight - 1.1;
+  for (const x of [-1.45, 1.45]) {
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.1, legLen, 0.1), frameMat);
+    leg.position.set(x, -1.1 - legLen / 2, -0.02);
+    leg.castShadow = true;
+    group.add(leg);
+    const foot = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.06, 0.9), frameMat);
+    foot.position.set(x, -standHeight + 0.03, -0.02);
+    foot.castShadow = true;
+    group.add(foot);
+  }
 
   function draw(d: BoardData): void {
     ctx.clearRect(0, 0, W, H);
@@ -1042,9 +1057,11 @@ function buildBoard(): { group: THREE.Group; draw: (d: BoardData) => void; dispo
     ctx.fillStyle = "#ff8a6b";
     ctx.font = `700 46px ${UI_FONT}`;
     ctx.fillText("今日用量", 40, 76);
+    // 接在標題實際寬度後面：字型 fallback 不同時標題寬度會變，寫死座標會疊字
+    const titleEnd = 40 + ctx.measureText("今日用量").width;
     ctx.fillStyle = "#b9a89c";
     ctx.font = `600 24px ${UI_FONT}`;
-    ctx.fillText("估算值", 200, 74);
+    ctx.fillText("原生值優先", titleEnd + 14, 74);
     ctx.fillStyle = "#e8d9cc";
     ctx.fillRect(40, 96, W - 80, 4);
 
@@ -1076,7 +1093,7 @@ function buildBoard(): { group: THREE.Group; draw: (d: BoardData) => void; dispo
       }
       ctx.fillStyle = "#8a756a";
       ctx.font = `600 28px ${UI_FONT}`;
-      ctx.fillText("估算成本", costEnd + 16, 302);
+      ctx.fillText("成本", costEnd + 16, 302);
 
       const rows: [string, number, string][] = [
         ["輸入", d.input, "#ff8a6b"],
@@ -1131,8 +1148,15 @@ function hash01(id: string): number {
   return ((h >>> 0) % 1000) / 1000;
 }
 
-function buildDesk(mats: Record<string, THREE.MeshStandardMaterial>): THREE.Group {
+function buildDesk(mats: Record<string, THREE.MeshStandardMaterial>, poolMat: THREE.Material): THREE.Group {
   const g = new THREE.Group();
+
+  // 地板光暈：在座位那一側（桌子前方），人坐的地方最亮
+  const pool = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 2.8), poolMat);
+  pool.rotation.x = -Math.PI / 2;
+  pool.position.set(0.2, 0.012, 1.1);
+  pool.renderOrder = 1;
+  g.add(pool);
 
   const top = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.12, 1.3), mats.desk);
   top.position.y = 0.78;
@@ -1174,7 +1198,35 @@ function buildDesk(mats: Record<string, THREE.MeshStandardMaterial>): THREE.Grou
   mug.castShadow = true;
   g.add(mug);
 
+  // 桌燈：左後角，燈臂往前彎、燈罩朝下照著鍵盤
+  const lampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.15, 0.05, 16), mats.metal);
+  lampBase.position.set(-1.0, 0.865, -0.35);
+  g.add(lampBase);
+  const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.7, 8), mats.metal);
+  arm.position.set(-1.0, 1.2, -0.25);
+  arm.rotation.x = 0.3;
+  g.add(arm);
+  const shade = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.22, 16, 1, true), mats.metal);
+  shade.position.set(-1.0, 1.52, -0.08);
+  shade.rotation.x = 0.5;
+  g.add(shade);
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 8), mats.lampBulb);
+  bulb.position.set(-1.0, 1.47, -0.05);
+  g.add(bulb);
+
   return g;
+}
+
+/** 放射漸層：中心白、往外透明。給地板光暈與吊燈光暈共用 */
+function makePoolTexture(): THREE.Texture {
+  const [canvas, ctx] = makeCanvas(128, 128);
+  const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, "rgba(255,255,255,1)");
+  g.addColorStop(0.45, "rgba(255,255,255,0.45)");
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  return toTexture(canvas);
 }
 
 function buildChair(

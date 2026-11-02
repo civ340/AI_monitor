@@ -58,3 +58,8 @@ export function shouldAlertBudget(
   if (!last) return true;
   return last.date !== today && costUsd !== last.cost;
 }
+
+/** 今日用量：後端一律帶帳本算的 usageToday（今天實際新增，可能是 0），實務上不會退回 usage；fallback 只給舊版後端／測試用（usage 為累計加總，會偏高） */
+export function todayUsage<U>(s: { usage?: U; usageToday?: U } | null | undefined): U | undefined {
+  return s?.usageToday ?? s?.usage;
+}
