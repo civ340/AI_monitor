@@ -37,6 +37,11 @@ export type AgentUsage = {
   costUsd?: number;
   /** costUsd 的來源：native＝Claude Code 原生值；未填＝token 估算 */
   costSource?: "native";
+  /**
+   * 用量的計算口徑版本（server/pricing.ts 的 ESTIMATE_BASIS）。口徑改了（例如開始把 subagent 算進來），
+   * token 與成本的累計值會一次跳動；用量帳本看到版本變了只換基準、不把跳動算成當天用量。未填＝1
+   */
+  basis?: number;
 };
 
 export type AgentTask = {
@@ -169,6 +174,22 @@ export type DaySummary = {
   usage: TodaySummary["usage"];
 };
 
+/** 依專案（工作目錄）加總的用量（GET /api/summary/projects?days=N），成本高的在前 */
+export type ProjectUsage = {
+  /** 工作目錄；不明（舊紀錄或 collector 沒給）時不帶，且永遠排最後 */
+  cwd?: string;
+  /** 這段期間有用量的 session（agent）數 */
+  sessions: number;
+  usage: TodaySummary["usage"];
+};
+
+/** GET /api/summary/projects 的回應 */
+export type ProjectUsageSummary = {
+  projects: ProjectUsage[];
+  /** 這段期間有用量的 session 總數（去重：換過專案的 session 在各列都算一次，這裡只算一次） */
+  sessions: number;
+};
+
 /** 首屏快照：GET /api/state */
 export type StateSnapshot = {
   agents: AgentState[];
@@ -194,3 +215,23 @@ export type Collector = {
   start(emit: (agents: AgentState[]) => void): Promise<void> | void;
   stop(): Promise<void> | void;
 };
+
+/** GET /api/line/status：LINE 推播是否啟用、本月額度。不含任何憑證 */
+export type LineStatus =
+  | { enabled: false }
+  | {
+      enabled: true;
+      /** 還沒查到（剛啟動、查詢失敗）＝null */
+      quota: {
+        /** null＝方案沒有上限 */
+        limit: number | null;
+        used: number;
+        /** null＝沒有上限 */
+        remaining: number | null;
+        checkedAt: number;
+      } | null;
+      /** 剩餘 ≤ 這個數時只送預算通知 */
+      reserve: number;
+      /** all＝照常、budget＝只送預算通知、none＝額度用完暫停 */
+      gate: "all" | "budget" | "none";
+    };

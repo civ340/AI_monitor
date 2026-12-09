@@ -225,7 +225,8 @@ async function toAgent(
       ? { ...transcript.usage, costUsd: native.costUsd, costSource: "native" as const }
       : transcript.usage;
   // 真實活動 = 狀態檔更新、transcript 寫入、hook 事件中最新的一個
-  const lastActivityAt = latestOf(updatedAt, transcript.mtimeMs, lastEventTs(events, sessionId));
+  // subagent 在跑時主 transcript 不動，用連 subagent 一起算的活動時間，不然會被誤判成卡住
+  const lastActivityAt = latestOf(updatedAt, transcript.activityMs ?? transcript.mtimeMs, lastEventTs(events, sessionId));
   const state = deriveState(raw.status, updatedAt, lastActivityAt);
 
   const agent: AgentState = {

@@ -13,6 +13,18 @@ import {
   projectName,
   readCredentials,
   selectDue,
+  BUDGET_RETRY_MS,
+  budgetDue,
+  formatBudgetMessage,
+  readBudgetMark,
+  selectStalled,
+  parseQuota,
+  parseConsumption,
+  quotaGate,
+  quotaRemaining,
+  QUOTA_REFRESH_MS,
+  QUOTA_RETRY_MS,
+  type BudgetReading,
   type FetchLike,
   type LinePushSettings,
 } from "@server/linePush.js";
@@ -59,13 +71,21 @@ function setup(opts: {
   settings?: Partial<LinePushSettings>;
   clock: { t: number };
   env?: Record<string, string | undefined>;
+  budget?: () => BudgetReading | undefined;
+  budgetFile?: string | null;
+  quotaFetch?: FetchLike | null;
 }) {
   const logs: string[] = [];
   const lp = createLinePush({
     agents: opts.agents,
+    budget: opts.budget,
+    // 測試絕不碰真正的 .data
+    budgetFile: opts.budgetFile ?? null,
     env: opts.env ?? ENV,
     settings: { ...DEFAULT_SETTINGS, ...opts.settings },
     fetch: opts.fetch,
+    // 額度查詢另外測；這裡不查，fetch 的呼叫只有推播
+    quotaFetch: opts.quotaFetch ?? null,
     now: () => opts.clock.t,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
   });
@@ -84,7 +104,16 @@ describe("設定與憑證", () => {
       waitingMinutes: 5,
       includeProject: true,
       maxPerHour: 2,
+      stalled: false,
+      budget: false,
+      dailyUsd: null,
+      quotaReserve: 10,
     });
+    expect(parseSettings({ stalled: true, budget: true }, { dailyUsd: 12.5 })).toMatchObject({ stalled: true, budget: true, dailyUsd: 12.5 });
+    // 新的推播類型預設關閉：舊設定升級後行為不變
+    expect(parseSettings({ waitingMinutes: 5 })).toMatchObject({ stalled: false, budget: false });
+    expect(parseSettings({}, { dailyUsd: -1 }).dailyUsd).toBeNull();
+    expect(parseSettings({}, { dailyUsd: "20" }).dailyUsd).toBeNull();
   });
 
   it("loadSettings：讀 linePush 區塊；檔案壞掉不丟例外", () => {
@@ -398,5 +427,337 @@ describe("formatMessage：白名單內容", () => {
     const big = formatMessage(many, now, { includeProject: true });
     expect(big.length).toBeLessThanOrEqual(MAX_TEXT_LENGTH);
     expect(big).toContain("還有 40 個");
+  });
+});
+
+describe("疑似卡住推播", () => {
+  const stuck = (p: Partial<AgentState> & { id: string }): AgentState =>
+    agent({ state: "working", waitingReason: undefined, stalled: true, lastActivityAt: T0 - 15 * MIN, ...p });
+
+  it("selectStalled：只挑 resident、working、stalled 的；推過就不再挑", () => {
+    const list = [
+      stuck({ id: "a" }),
+      stuck({ id: "sub", kind: "transient", parent: "a" }),
+      stuck({ id: "idle", state: "idle" }),
+      agent({ id: "ok", state: "working" }),
+    ];
+    const due = selectStalled(list, new Set());
+    expect(due.map((d) => d.key)).toHaveLength(1);
+    expect(due[0]).toMatchObject({ kind: "stalled", since: T0 - 15 * MIN });
+    expect(selectStalled(list, new Set(due.map((d) => d.key)))).toEqual([]);
+  });
+
+  it("推一則「好像卡住了」；同一段 working 恢復後又卡住不重推；新的 working 段落會再推", async () => {
+    const f = okFetch();
+    const clock = { t: T0 };
+    let list = [stuck({ id: "a" })];
+    const { lp } = setup({ agents: () => list, fetch: f.fetch, clock, settings: { stalled: true } });
+    await lp.tick();
+    expect(f.calls).toHaveLength(1);
+    const text = bodyText(f.calls[0]!);
+    expect(text).toContain("需要你看一下");
+    expect(text).toContain("好像卡住了，已 15 分鐘沒動靜");
+
+    list = [agent({ id: "a", state: "working" })];
+    await lp.tick();
+    list = [stuck({ id: "a" })];
+    await lp.tick();
+    expect(f.calls).toHaveLength(1);
+
+    list = [stuck({ id: "a", stateSince: T0 + MIN })];
+    clock.t += 2 * MIN;
+    await lp.tick();
+    expect(f.calls).toHaveLength(2);
+  });
+
+  it("stalled: false 關掉就不推；waiting 仍照推", async () => {
+    const f = okFetch();
+    const clock = { t: T0 + 10 * MIN };
+    const { lp } = setup({ agents: () => [stuck({ id: "a" }), agent({ id: "w" })], fetch: f.fetch, clock, settings: { stalled: false } });
+    await lp.tick();
+    expect(f.calls).toHaveLength(1);
+    expect(bodyText(f.calls[0]!)).not.toContain("卡住");
+    expect(bodyText(f.calls[0]!)).toContain("有 agent 在等你");
+  });
+});
+
+describe("超過每日預算推播", () => {
+  const today = "2026-11-02";
+
+  it("budgetDue：關掉、沒預算、沒超過、今天推過都不推", () => {
+    const on = { budget: true, dailyUsd: 20 };
+    expect(budgetDue({ date: today, costUsd: 21 }, on, null)).toBe(true);
+    expect(budgetDue({ date: today, costUsd: 20 }, on, null)).toBe(true);
+    expect(budgetDue({ date: today, costUsd: 19.99 }, on, null)).toBe(false);
+    expect(budgetDue({ date: today, costUsd: 21 }, on, today)).toBe(false);
+    expect(budgetDue({ date: today, costUsd: 21 }, on, "2026-11-01")).toBe(true);
+    expect(budgetDue({ date: today, costUsd: 21 }, { budget: false, dailyUsd: 20 }, null)).toBe(false);
+    expect(budgetDue({ date: today, costUsd: 21 }, { budget: true, dailyUsd: null }, null)).toBe(false);
+    expect(budgetDue({ date: today, costUsd: Number.NaN }, on, null)).toBe(false);
+    expect(budgetDue(undefined, on, null)).toBe(false);
+  });
+
+  it("訊息只有金額", () => {
+    expect(formatBudgetMessage(21.456, 20)).toBe("[AI Monitor] 今日花費 $21.46，已超過預算 $20.00");
+  });
+
+  it("一天只推一則；紀錄落地，重啟後同一天不再推；隔天會再推", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aim-lb-"));
+    const file = join(dir, "sub", "line-budget.json");
+    const f = okFetch();
+    const clock = { t: T0 };
+    let reading: BudgetReading = { date: today, costUsd: 25 };
+    const opts = { agents: () => [], fetch: f.fetch, clock, settings: { dailyUsd: 20, budget: true }, budget: () => reading, budgetFile: file };
+    const { lp } = setup(opts);
+    await lp.tick();
+    await lp.tick();
+    expect(f.calls).toHaveLength(1);
+    expect(bodyText(f.calls[0]!)).toContain("$25.00");
+    expect(readBudgetMark(file)).toBe(today);
+
+    const again = setup(opts);
+    await again.lp.tick();
+    expect(f.calls).toHaveLength(1);
+
+    reading = { date: "2026-11-03", costUsd: 30 };
+    await again.lp.tick();
+    expect(f.calls).toHaveLength(2);
+  });
+
+  it("送失敗不記錄：隔 BUDGET_RETRY_MS 再試，成功後才寫紀錄", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aim-lb-"));
+    const file = join(dir, "line-budget.json");
+    let status = 429;
+    const calls: Call[] = [];
+    const fetch: FetchLike = async (url, init) => {
+      calls.push({ url, init });
+      return { status, ok: status < 300, body: null };
+    };
+    const clock = { t: T0 };
+    const { lp } = setup({ agents: () => [], fetch, clock, settings: { dailyUsd: 20, budget: true }, budget: () => ({ date: today, costUsd: 25 }), budgetFile: file });
+    await lp.tick();
+    expect(calls).toHaveLength(1);
+    expect(readBudgetMark(file)).toBeNull();
+    clock.t += BUDGET_RETRY_MS - 1;
+    await lp.tick();
+    expect(calls).toHaveLength(1);
+    status = 200;
+    clock.t += 1;
+    await lp.tick();
+    expect(calls).toHaveLength(2);
+    expect(readBudgetMark(file)).toBe(today);
+    clock.t += BUDGET_RETRY_MS;
+    await lp.tick();
+    expect(calls).toHaveLength(2);
+  });
+
+  it("預算推播一直失敗：重試不佔每小時上限，等待通知照常送", async () => {
+    let failBudget = true;
+    const calls: Call[] = [];
+    const fetch: FetchLike = async (url, init) => {
+      calls.push({ url, init });
+      const isBudget = bodyText({ url, init }).includes("預算");
+      const status = isBudget && failBudget ? 500 : 200;
+      return { status, ok: status < 300, body: null };
+    };
+    const clock = { t: T0 };
+    let list: AgentState[] = [];
+    const { lp } = setup({
+      agents: () => list,
+      fetch,
+      clock,
+      settings: { dailyUsd: 20, budget: true, maxPerHour: 2, waitingMinutes: 1 },
+      budget: () => ({ date: today, costUsd: 25 }),
+    });
+    // 一小時內預算重試 6 次（全失敗）
+    for (let i = 0; i < 6; i++) {
+      await lp.tick();
+      clock.t += BUDGET_RETRY_MS;
+    }
+    expect(calls).toHaveLength(6);
+    failBudget = false;
+    list = [agent({ id: "w", stateSince: clock.t - 2 * MIN })];
+    clock.t -= 1; // 還在預算的重試間隔內，這次只會送等待通知
+    await lp.tick();
+    expect(calls).toHaveLength(7);
+    expect(bodyText(calls[6]!)).toContain("等你");
+  });
+
+  it("沒設預算或關掉預算推播：完全不讀用量", async () => {
+    let reads = 0;
+    const budget = (): BudgetReading => {
+      reads++;
+      return { date: today, costUsd: 99 };
+    };
+    const clock = { t: T0 };
+    await setup({ agents: () => [], fetch: okFetch().fetch, clock, budget }).lp.tick();
+    await setup({ agents: () => [], fetch: okFetch().fetch, clock, budget, settings: { dailyUsd: 20, budget: false } }).lp.tick();
+    expect(reads).toBe(0);
+  });
+
+  it("readBudgetMark：壞檔或格式不對回 null", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aim-lb-"));
+    const bad = join(dir, "bad.json");
+    writeFileSync(bad, "{nope");
+    expect(readBudgetMark(bad)).toBeNull();
+    writeFileSync(bad, JSON.stringify({ date: "../../x" }));
+    expect(readBudgetMark(bad)).toBeNull();
+    expect(readBudgetMark(join(dir, "missing.json"))).toBeNull();
+    expect(readBudgetMark(null)).toBeNull();
+  });
+
+  it("等待與預算同時到：各送一則，都算進每小時上限", async () => {
+    const f = okFetch();
+    const clock = { t: T0 + 10 * MIN };
+    const { lp } = setup({
+      agents: () => [agent({ id: "a" })],
+      fetch: f.fetch,
+      clock,
+      settings: { dailyUsd: 20, budget: true, maxPerHour: 1 },
+      budget: () => ({ date: today, costUsd: 30 }),
+    });
+    await lp.tick();
+    expect(f.calls).toHaveLength(1);
+    expect(bodyText(f.calls[0]!)).toContain("等你");
+    clock.t += 61 * MIN;
+    await lp.tick();
+    expect(f.calls).toHaveLength(2);
+    expect(bodyText(f.calls[1]!)).toContain("預算");
+  });
+});
+
+describe("LINE 月額度", () => {
+  /** 查額度的假 fetch：回 limit／used（可改），記下呼叫的 URL */
+  function quotaApi(state: { limit: number | null; used: number; status?: number }) {
+    const urls: string[] = [];
+    const fetch: FetchLike = async (url, init) => {
+      urls.push(url);
+      expect(init.method).toBe("GET");
+      expect(init.redirect).toBe("error");
+      const status = state.status ?? 200;
+      const body = url.endsWith("/consumption")
+        ? { totalUsage: state.used }
+        : state.limit === null
+          ? { type: "none" }
+          : { type: "limited", value: state.limit };
+      return { status, ok: status === 200, body: null, text: async () => JSON.stringify(body) };
+    };
+    return { fetch, urls };
+  }
+
+  it("parseQuota／parseConsumption：只收合法格式", () => {
+    expect(parseQuota({ type: "none" })).toBeNull();
+    expect(parseQuota({ type: "limited", value: 200 })).toBe(200);
+    expect(parseQuota({ type: "limited", value: -1 })).toBeUndefined();
+    expect(parseQuota({ type: "limited", value: "200" })).toBeUndefined();
+    expect(parseQuota(null)).toBeUndefined();
+    expect(parseConsumption({ totalUsage: 12 })).toBe(12);
+    expect(parseConsumption({ totalUsage: 1.5 })).toBeUndefined();
+    expect(parseConsumption([])).toBeUndefined();
+  });
+
+  it("quotaGate／quotaRemaining", () => {
+    expect(quotaRemaining(null)).toBe(Infinity);
+    expect(quotaRemaining({ limit: null, used: 5, checkedAt: 0 })).toBe(Infinity);
+    expect(quotaRemaining({ limit: 200, used: 250, checkedAt: 0 })).toBe(0);
+    expect(quotaGate(Infinity, 10)).toBe("all");
+    expect(quotaGate(11, 10)).toBe("all");
+    expect(quotaGate(10, 10)).toBe("budget");
+    expect(quotaGate(1, 0)).toBe("all");
+    expect(quotaGate(0, 0)).toBe("none");
+  });
+
+  it("額度充足：照常推，成功後本地 +1；status 不含憑證", async () => {
+    const clock = { t: T0 + 11 * MIN };
+    const q = quotaApi({ limit: 200, used: 50 });
+    const f = okFetch();
+    const { lp } = setup({ agents: () => [agent({ id: "a" })], fetch: f.fetch, quotaFetch: q.fetch, clock });
+    await lp.tick();
+    expect(q.urls).toHaveLength(2);
+    expect(f.calls).toHaveLength(1);
+    const st = lp.status();
+    expect(st).toMatchObject({ enabled: true, gate: "all", reserve: 10, quota: { limit: 200, used: 51, remaining: 149 } });
+    expect(JSON.stringify(st)).not.toContain(TOKEN);
+    expect(JSON.stringify(st)).not.toContain(TO);
+  });
+
+  it("剩餘 ≤ 保留量：waiting 不送，預算照送；額度回來後 waiting 補送", async () => {
+    const clock = { t: T0 + 11 * MIN };
+    const state = { limit: 200 as number | null, used: 195 };
+    const q = quotaApi(state);
+    const f = okFetch();
+    const { lp, logs } = setup({
+      agents: () => [agent({ id: "a" })],
+      fetch: f.fetch,
+      quotaFetch: q.fetch,
+      clock,
+      settings: { budget: true, dailyUsd: 10 },
+      budget: () => ({ date: "2027-01-15", costUsd: 12 }),
+    });
+    await lp.tick();
+    expect(f.calls).toHaveLength(1);
+    expect(bodyText(f.calls[0]!)).toContain("預算");
+    expect(lp.status()).toMatchObject({ gate: "budget" });
+    expect(logs.filter((l) => l.includes("只保留給預算通知"))).toHaveLength(1);
+    await lp.tick();
+    expect(f.calls).toHaveLength(1);
+    expect(logs.filter((l) => l.includes("只保留給預算通知"))).toHaveLength(1);
+
+    state.limit = null; // 換了無上限方案
+    clock.t += QUOTA_REFRESH_MS;
+    await lp.tick();
+    expect(f.calls).toHaveLength(2);
+    expect(bodyText(f.calls[1]!)).toContain("等你");
+    expect(lp.status()).toMatchObject({ gate: "all", quota: { limit: null, remaining: null } });
+  });
+
+  it("額度用完：什麼都不送；也不讀用量", async () => {
+    const clock = { t: T0 + 11 * MIN };
+    const q = quotaApi({ limit: 200, used: 200 });
+    const f = okFetch();
+    const budget = vi.fn(() => ({ date: "2027-01-15", costUsd: 99 }));
+    const { lp, logs } = setup({
+      agents: () => [agent({ id: "a" })],
+      fetch: f.fetch,
+      quotaFetch: q.fetch,
+      clock,
+      settings: { budget: true, dailyUsd: 10, quotaReserve: 0 },
+      budget,
+    });
+    await lp.tick();
+    expect(f.calls).toHaveLength(0);
+    expect(budget).not.toHaveBeenCalled();
+    expect(logs.some((l) => l.includes("額度已用完"))).toBe(true);
+  });
+
+  it("查額度失敗：視為未知、照常推；15 分鐘內不重查", async () => {
+    const clock = { t: T0 + 11 * MIN };
+    const q = quotaApi({ limit: 200, used: 0, status: 500 });
+    const f = okFetch();
+    const { lp } = setup({ agents: () => [agent({ id: "a" })], fetch: f.fetch, quotaFetch: q.fetch, clock });
+    await lp.tick();
+    expect(f.calls).toHaveLength(1);
+    expect(lp.status()).toMatchObject({ enabled: true, quota: null, gate: "all" });
+    clock.t += MIN;
+    await lp.tick();
+    expect(q.urls).toHaveLength(2);
+  });
+
+  it("推播被 429：一分鐘後就重查額度", async () => {
+    const clock = { t: T0 + 11 * MIN };
+    const q = quotaApi({ limit: 200, used: 100 });
+    const f = okFetch(429);
+    const list = [agent({ id: "a" })];
+    const { lp } = setup({ agents: () => list, fetch: f.fetch, quotaFetch: q.fetch, clock });
+    await lp.tick();
+    expect(q.urls).toHaveLength(2);
+    clock.t += QUOTA_RETRY_MS;
+    await lp.tick();
+    expect(q.urls).toHaveLength(4);
+  });
+
+  it("沒設憑證：status 只回 enabled:false", () => {
+    const { lp } = setup({ agents: () => [], clock: { t: T0 }, env: {} });
+    expect(lp.status()).toEqual({ enabled: false });
   });
 });

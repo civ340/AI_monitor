@@ -1,8 +1,8 @@
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { AgentUsage } from "@shared/types.js";
-import { contextLimitFor, estimateCostUsd } from "../pricing.js";
+import { contextLimitFor, ESTIMATE_BASIS, estimateCostUsd } from "../pricing.js";
 import { SESSION_ID_RE } from "./claudeTasks.js";
 import { createReadState, readRange, splitCompleteLines, type ReadState } from "./incrementalRead.js";
 
@@ -20,6 +20,8 @@ export type MessageUsage = {
   outputTokens: number;
   cacheReadTokens: number;
   cacheCreationTokens: number;
+  /** cacheCreationTokens 裡 1 小時 TTL 的部分（usage.cache_creation.ephemeral_1h_input_tokens） */
+  cacheWrite1hTokens: number;
   /** 子 agent（isSidechain）的訊息不代表主 session 的 context 大小 */
   sidechain: boolean;
 };
@@ -45,6 +47,8 @@ export function parseAssistantUsage(line: string): { id: string; usage: MessageU
   const u = msg.usage as Record<string, unknown> | null;
   if (!u || typeof u !== "object") return null;
   if (typeof msg.id !== "string" || msg.id === "") return null;
+  const cc = u.cache_creation as Record<string, unknown> | null | undefined;
+  const cacheCreation = num(u.cache_creation_input_tokens);
   // Claude Code 對失敗／合成訊息會寫 <synthetic> 且 usage 全 0
   const model = typeof msg.model === "string" && msg.model !== "<synthetic>" ? msg.model.slice(0, MAX_MODEL_CHARS) : undefined;
   return {
@@ -54,7 +58,8 @@ export function parseAssistantUsage(line: string): { id: string; usage: MessageU
       inputTokens: num(u.input_tokens),
       outputTokens: num(u.output_tokens),
       cacheReadTokens: num(u.cache_read_input_tokens),
-      cacheCreationTokens: num(u.cache_creation_input_tokens),
+      cacheCreationTokens: cacheCreation,
+      cacheWrite1hTokens: Math.min(cacheCreation, num(cc && typeof cc === "object" ? cc.ephemeral_1h_input_tokens : undefined)),
       sidechain: raw.isSidechain === true,
     },
   };
@@ -104,6 +109,7 @@ export function summarizeUsage(t: UsageTracker): AgentUsage | undefined {
     outputTokens: output,
     cacheReadTokens: cacheRead,
     cacheCreationTokens: cacheCreation,
+    basis: ESTIMATE_BASIS,
   };
   if (t.last) {
     usage.contextTokens = t.last.inputTokens + t.last.cacheReadTokens + t.last.cacheCreationTokens;
@@ -117,6 +123,22 @@ export function summarizeUsage(t: UsageTracker): AgentUsage | undefined {
 export function encodeProjectDir(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, "-");
 }
+
+/** subagent transcript 檔名（agent-<id>.jsonl 之類）；不收路徑字元 */
+const SUBAGENT_FILE_RE = /^[A-Za-z0-9._-]{1,200}\.jsonl$/;
+/** subagent 檔這麼久沒長大就算「安靜」：之後最多每 SUB_RECHECK_MS 才 stat 一次（長 session 可能有上百個做完的 subagent） */
+export const SUB_QUIET_MS = 5 * 60_000;
+export const SUB_RECHECK_MS = 5 * 60_000;
+
+type SubState = {
+  rs: ReadState;
+  /** 最後看到的 mtime（算活動時間用） */
+  mtimeMs: number;
+  /** 最後一次讀到新內容的時間 */
+  grewAt: number;
+  /** 最後一次 stat 的時間 */
+  checkedAt: number;
+};
 
 /** 一次讀進記憶體並 parse 的上限；每段之間讓出 event loop，讀數十 MB 的 transcript 不會卡住 HTTP／SSE */
 export const READ_CHUNK_BYTES = 2 * 1024 * 1024;
@@ -133,12 +155,15 @@ async function readChunked(
   rs: ReadState,
   onLines: (lines: string[]) => void,
   onReset: () => void,
-): Promise<void> {
+): Promise<{ mtimeMs: number } | undefined> {
   let size: number;
+  let mtimeMs: number;
   try {
-    size = (await stat(path)).size;
+    const st = await stat(path);
+    size = st.size;
+    mtimeMs = st.mtimeMs;
   } catch {
-    return;
+    return undefined;
   }
   if (size < rs.offset) {
     rs.offset = 0;
@@ -154,6 +179,7 @@ async function readChunked(
     onLines(lines);
     if (rs.offset < size) await yieldToEventLoop();
   }
+  return { mtimeMs };
 }
 
 export type UsageReaderOptions = {
@@ -168,6 +194,8 @@ export type UsageReaderOptions = {
 
 type Entry = {
   path?: string;
+  /** <session>/subagents/*.jsonl 各自的讀取位置（subagent 的用量也算進這個 session） */
+  subs: Map<string, SubState>;
   /** 背景模式：首次讀取已完成，usage 可對外 */
   primed: boolean;
   priming: boolean;
@@ -176,9 +204,15 @@ type Entry = {
   /** 串行化：scan 可能重疊，兩個讀取同時推進同一個 offset 會互相踩到 */
   chain: Promise<unknown>;
   mtimeMs?: number;
+  /** 主 transcript 與 subagent transcript 裡最新的 mtime */
+  activityMs?: number;
 };
 
-export type TranscriptUsage = { usage?: AgentUsage; mtimeMs?: number };
+/**
+ * mtimeMs＝主 transcript 的 mtime（判斷原生成本是否過期用）；
+ * activityMs＝連 subagent 一起算的最後活動時間（subagent 在跑時主 transcript 可能很久不動，不能當成卡住）
+ */
+export type TranscriptUsage = { usage?: AgentUsage; mtimeMs?: number; activityMs?: number };
 
 /**
  * 每個 session 一份增量讀取狀態；用完（session 離場）要呼叫 forget 釋放。
@@ -223,7 +257,7 @@ export function createTranscriptUsageReader(root: string = PROJECTS_ROOT, opts: 
       if (!SESSION_ID_RE.test(sessionId)) return {};
       let e = entries.get(sessionId);
       if (!e) {
-        e = { rs: createReadState(), tracker: createUsageTracker(), chain: Promise.resolve(), primed: !opts.background, priming: false };
+        e = { rs: createReadState(), subs: new Map(), tracker: createUsageTracker(), chain: Promise.resolve(), primed: !opts.background, priming: false };
         entries.set(sessionId, e);
       }
       const entry = e;
@@ -231,21 +265,53 @@ export function createTranscriptUsageReader(root: string = PROJECTS_ROOT, opts: 
         try {
           if (!entry.path) entry.path = await locate(sessionId, cwd);
           if (!entry.path) return {};
-          await readChunked(
-            entry.path,
-            entry.rs,
-            (lines) => {
-              for (const l of lines) applyUsageLine(entry.tracker, l);
-            },
-            () => {
-              entry.tracker = createUsageTracker();
-            },
-          );
-          entry.mtimeMs = (await stat(entry.path)).mtimeMs;
+          const path = entry.path;
+          const onLines = (lines: string[]): void => {
+            for (const l of lines) applyUsageLine(entry.tracker, l);
+          };
+          // 任何一個檔被取代（變小）就全部重讀：tracker 是共用的，沒辦法只扣掉那個檔的訊息
+          let reset = false;
+          const resetAll = (): void => {
+            reset = true;
+            entry.tracker = createUsageTracker();
+            entry.rs.offset = 0;
+            entry.rs.carry = Buffer.alloc(0);
+            entry.subs.clear();
+          };
+          for (let pass = 0; pass < 2; pass++) {
+            reset = false;
+            await readChunked(path, entry.rs, onLines, resetAll);
+            // subagent 的 transcript：Claude Code 寫在 <session>/subagents/ 底下，原生成本也包含它們
+            const subDir = join(dirname(path), sessionId, "subagents");
+            let names: string[] = [];
+            try {
+              names = (await readdir(subDir)).filter((n) => SUBAGENT_FILE_RE.test(n));
+            } catch {
+              // 沒有 subagent
+            }
+            const now = Date.now();
+            for (const n of names) {
+              let sub = entry.subs.get(n);
+              if (!sub) entry.subs.set(n, (sub = { rs: createReadState(), mtimeMs: 0, grewAt: now, checkedAt: Number.NEGATIVE_INFINITY }));
+              // 做完的 subagent 不必每次掃描都 stat；偶爾看一下（萬一又被接著寫）
+              if (now - sub.grewAt >= SUB_QUIET_MS && now - sub.checkedAt < SUB_RECHECK_MS) continue;
+              const before = sub.rs.offset;
+              const st = await readChunked(join(subDir, n), sub.rs, onLines, resetAll);
+              if (reset) break;
+              sub.checkedAt = now;
+              if (st) sub.mtimeMs = st.mtimeMs;
+              if (sub.rs.offset !== before) sub.grewAt = now;
+            }
+            if (!reset) break;
+          }
+          entry.mtimeMs = (await stat(path)).mtimeMs;
+          let act = entry.mtimeMs;
+          for (const sub of entry.subs.values()) if (sub.mtimeMs > act) act = sub.mtimeMs;
+          entry.activityMs = act;
         } catch (err) {
           console.error("[claude-usage] 讀取 transcript 失敗:", err);
         }
-        return { usage: summarizeUsage(entry.tracker), mtimeMs: entry.mtimeMs };
+        return { usage: summarizeUsage(entry.tracker), mtimeMs: entry.mtimeMs, activityMs: entry.activityMs };
       };
       if (!entry.primed) {
         // 背景首次讀取：先回不含 usage 的結果（只帶 mtime），讀完再通知呼叫端重新掃描

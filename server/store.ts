@@ -1,11 +1,12 @@
 import type { AgentState, StreamEvent } from "@shared/types.js";
+import { STALL_MS } from "@shared/stall.js";
 import { appendHistory, diffHistory, HISTORY_FILE, serverStartEvent, shutdownHistory, snapshotHistory } from "./history.js";
+
+export { STALL_MS };
 
 /** 畫面容量：超過的 transient 不上場，只計入 overflow */
 const MAX_TRANSIENT = 4;
 
-/** working 但超過這麼久沒有真實活動 → stalled */
-export const STALL_MS = 10 * 60_000;
 /** 重新評估 stalled 的週期 */
 export const STALL_CHECK_MS = 30_000;
 
@@ -156,12 +157,16 @@ export class Store {
     );
   }
 
-  /** 上場名單 + 溢出人數，避免房間被 subagent 塞爆 */
-  visible(): { agents: AgentState[]; overflow: number } {
+  /** 全部 agent，並帶上 stalled（不裁切）。LINE 推播這類不受畫面容量限制的消費端用 */
+  annotated(now: number = Date.now()): AgentState[] {
     const raw = this.all();
     const byId = new Map(raw.map((a) => [a.id, a]));
-    const now = Date.now();
-    const all = raw.map((a) => withStalled(a, byId, now));
+    return raw.map((a) => withStalled(a, byId, now));
+  }
+
+  /** 上場名單 + 溢出人數，避免房間被 subagent 塞爆 */
+  visible(): { agents: AgentState[]; overflow: number } {
+    const all = this.annotated();
     const residents = all.filter((a) => a.kind === "resident");
     const transients = all.filter((a) => a.kind === "transient");
     return {

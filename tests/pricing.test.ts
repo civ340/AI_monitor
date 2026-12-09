@@ -25,6 +25,25 @@ describe("pricing 前綴比對", () => {
   });
 });
 
+describe("pricing 快取寫入 TTL 與長 prompt 加價", () => {
+  it("1 小時 TTL 的快取寫入按 input x 2，其餘 x 1.25；1h 超過總寫入量時以總量為上限", () => {
+    const base = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: M };
+    expect(estimateCostUsd("claude-opus-5-5", base)).toBeCloseTo(4 * 1.25, 6);
+    expect(estimateCostUsd("claude-opus-5-5", { ...base, cacheWrite1hTokens: M })).toBeCloseTo(4 * 2, 6);
+    expect(estimateCostUsd("claude-opus-5-5", { ...base, cacheWrite1hTokens: M / 2 })).toBeCloseTo(4 * 2 * 0.5 + 4 * 1.25 * 0.5, 6);
+    expect(estimateCostUsd("claude-opus-5-5", { ...base, cacheWrite1hTokens: 5 * M })).toBeCloseTo(4 * 2, 6);
+  });
+
+  it("haiku-5-5：prompt 超過 10 萬 token 才用長 prompt 價格", () => {
+    const short = { inputTokens: 100_000, outputTokens: M, cacheReadTokens: 0, cacheCreationTokens: 0 };
+    expect(estimateCostUsd("claude-haiku-5-5", short)).toBeCloseTo((100_000 * 0.1) / M + 0.5, 9);
+    const long = { ...short, inputTokens: 100_001 };
+    expect(estimateCostUsd("claude-haiku-5-5", long)).toBeCloseTo((100_001 * 0.5) / M + 2.5, 9);
+    // 其他模型沒有長 prompt 加價
+    expect(estimateCostUsd("claude-opus-5-5", { ...long, outputTokens: 0 })).toBeCloseTo((100_001 * 4) / M, 9);
+  });
+});
+
 describe("pricing 成本與 context 上限", () => {
   it("sonnet-4-6：沒列 cacheRead 用 input x 0.1；cache write 用 input x 1.25", () => {
     const c = estimateCostUsd("claude-sonnet-4-6", {

@@ -1,7 +1,7 @@
 {
   "$comment": "agent 的顯示設定。collector 只負責狀態，長相與台詞在這裡調。key 對應 AgentState.name 的正規化結果。",
   "budget": { "dailyUsd": 20 },
-  "linePush": { "waitingMinutes": 10, "includeProject": false, "maxPerHour": 6 },
+  "linePush": { "waitingMinutes": 10, "includeProject": false, "maxPerHour": 6, "stalled": true, "budget": true },
   "agents": {
     "claude": {
       "label": "Claude Code",

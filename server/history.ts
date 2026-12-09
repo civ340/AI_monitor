@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { open, readFile, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -370,6 +370,13 @@ export function parseDays(q: unknown): number | null {
   return n >= 1 && n <= MAX_SUMMARY_DAYS ? n : null;
 }
 
+/** 近 N 天（含今天）的本地日期，舊→新。跟逐日統計用同一個 dayStartOffset，兩張表的日期範圍才會一致 */
+export function recentDates(days: number, now: number): string[] {
+  const out: string[] = [];
+  for (let i = days - 1; i >= 0; i--) out.push(localDateKey(dayStartOffset(now, -i)));
+  return out;
+}
+
 /** 本地日期 YYYY-MM-DD */
 export function localDateKey(ts: number): string {
   const d = new Date(ts);
@@ -492,6 +499,44 @@ export function computeDays(
   return out;
 }
 
+/** 過去日子的工作／等待統計封存檔（見 HistoryDaysIndex 的說明） */
+export const DAYS_ARCHIVE_FILE = fileURLToPath(new URL("../.data/days-archive.json", import.meta.url));
+/** 封存保留天數；畫面最多看 MAX_SUMMARY_DAYS 天，多留一些給之後的週報／月報 */
+export const ARCHIVE_RETENTION_DAYS = 90;
+/** 一天結束後要再等這麼久才封存：晚到（亂序）的事件還有機會被算進去 */
+export const ARCHIVE_GRACE_MS = 60 * 60_000;
+
+type ArchivedDay = Omit<DaySummary, "usage">;
+
+function isNonNeg(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
+function parseArchivedDay(date: string, v: unknown): ArchivedDay | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  const sub = o.subagents as Record<string, unknown> | undefined;
+  if (!isNonNeg(o.since) || !isNonNeg(o.workingMs) || !isNonNeg(o.waitingMs) || !sub || !isNonNeg(sub.count) || !isNonNeg(sub.totalMs)) return null;
+  return { date, since: o.since, workingMs: o.workingMs, waitingMs: o.waitingMs, subagents: { count: sub.count, totalMs: sub.totalMs } };
+}
+
+/** 讀封存檔；不存在或壞掉回空的（只是少了封存，不影響服務） */
+export function readDaysArchive(file: string | null): Map<string, ArchivedDay> {
+  const out = new Map<string, ArchivedDay>();
+  if (!file) return out;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as { version?: unknown; days?: unknown };
+    if (raw?.version !== 1 || !raw.days || typeof raw.days !== "object") return out;
+    for (const [date, v] of Object.entries(raw.days as Record<string, unknown>)) {
+      const d = parseArchivedDay(date, v);
+      if (d) out.set(date, d);
+    }
+  } catch {
+    // 沒有封存檔或壞檔：從空的開始
+  }
+  return out;
+}
+
 function withUsage(sum: DaySummary, usageFor?: (date: string) => DaySummary["usage"] | undefined): DaySummary {
   return { ...sum, subagents: { ...sum.subagents }, usage: usageFor?.(sum.date) ?? { ...EMPTY_USAGE } };
 }
@@ -515,8 +560,28 @@ export class HistoryDaysIndex {
   private offset = 0;
   private cache = new Map<string, { sum: DaySummary; lim: number }>();
   private chain: Promise<unknown> = Promise.resolve();
+  /** 目前檔＋.1 裡最早的事件時間（過濾掉 30 天以前之前）。比某天 00:00 早＝那天的歷史是完整的 */
+  private earliestTs = Infinity;
+  /**
+   * this.events 從這個時間開始（fullLoad 時的 30 天視窗起點）。這天 00:00 之前的事件被過濾掉了，
+   * 所以「這一天」算不到前一天延續過來的狀態（例如 23:00 開始工作一路做到隔天）——它不能封存。
+   */
+  private eventsFrom = Infinity;
+  private archive: Map<string, ArchivedDay>;
 
-  constructor(private file: string) {}
+  /**
+   * archiveFile：過去日子的封存檔。history.jsonl 滿 5 MB 就輪替、只留一份 .1，
+   * 用量大時 30 天前半段的原始事件會被丟掉。所以一天結束（加 ARCHIVE_GRACE_MS）、
+   * 而且當下的歷史完整涵蓋那天時，就把那天的工作／等待統計封存起來，之後一律用封存值。
+   * 歷史已經不完整的日子不封存 —— 寧可顯示現有的資料，也不把殘缺的數字永久寫死。
+   * 成本不封存：它本來就來自用量帳本（保留 60 天）。null＝不封存（測試用）。
+   */
+  constructor(
+    private file: string,
+    private archiveFile: string | null = null,
+  ) {
+    this.archive = readDaysArchive(archiveFile);
+  }
 
   /** 測試用：快取目前條目數 */
   get cachedDays(): number {
@@ -532,15 +597,62 @@ export class HistoryDaysIndex {
       const start = dayStartOffset(now, -i);
       const end = dayStartOffset(now, -i + 1);
       const key = localDateKey(start);
+      const archived = this.archive.get(key);
+      if (archived) {
+        out.push(withUsage({ ...archived, usage: { ...EMPTY_USAGE } }, usageFor));
+        continue;
+      }
       let sum = this.cache.get(key)?.sum;
       if (!sum) {
         const c = dayCore(this.events, start, end, now);
         sum = c.sum;
         if (end <= now && c.lim !== undefined) this.cache.set(key, { sum, lim: c.lim });
       }
+      if (this.archivable(start, end, now)) this.toArchive(key, sum);
       out.push(withUsage(sum, usageFor));
     }
+    this.saveArchive(now);
     return out;
+  }
+
+  private archiveDirty = false;
+
+  /**
+   * 能不能封存：一天結束超過 ARCHIVE_GRACE_MS、原始歷史涵蓋到那天 00:00 之前（沒被輪替掉），
+   * 而且那天不是記憶體裡最舊的一天（最舊那天缺前一天延續過來的狀態，數字可能偏低）。
+   */
+  private archivable(start: number, end: number, now: number): boolean {
+    return end + ARCHIVE_GRACE_MS <= now && this.earliestTs <= start && start > this.eventsFrom;
+  }
+
+  /**
+   * 把能封存的過去日子都封存起來（不需要有人打開多日檢視）。index.ts 定時呼叫：
+   * 否則很久沒看多日檢視時，history.jsonl 輪替兩次後那些日子的原始事件就沒了。
+   */
+  async archivePending(now: number): Promise<void> {
+    await this.days(MAX_SUMMARY_DAYS, now);
+  }
+
+  private toArchive(key: string, sum: DaySummary): void {
+    const { usage: _usage, ...rest } = sum;
+    this.archive.set(key, { ...rest, subagents: { ...rest.subagents } });
+    this.archiveDirty = true;
+  }
+
+  /** 有新封存才寫；順便丟掉超過保留天數的。原子寫入，失敗只 warn */
+  private saveArchive(now: number): void {
+    if (!this.archiveFile || !this.archiveDirty) return;
+    const cutoff = localDateKey(dayStartOffset(now, -ARCHIVE_RETENTION_DAYS));
+    for (const k of [...this.archive.keys()]) if (k < cutoff) this.archive.delete(k);
+    try {
+      mkdirSync(dirname(this.archiveFile), { recursive: true });
+      const tmp = `${this.archiveFile}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ version: 1, days: Object.fromEntries(this.archive) }));
+      renameSync(tmp, this.archiveFile);
+      this.archiveDirty = false;
+    } catch (err) {
+      console.warn("[history] 寫入每日封存失敗:", err);
+    }
   }
 
   private async refresh(now: number): Promise<void> {
@@ -582,7 +694,10 @@ export class HistoryDaysIndex {
     this.cache.clear();
     const [old, cur] = await Promise.all([readJsonl(this.file + ".1"), readFrom(this.file, 0, Infinity)]);
     const cutoff = dayStartOffset(now, -(MAX_SUMMARY_DAYS - 1));
-    this.events = [...old, ...cur.events].filter((e) => e.ts >= cutoff).sort((a, b) => a.ts - b.ts);
+    const all = [...old, ...cur.events];
+    this.earliestTs = all.reduce((m, e) => (e.ts < m ? e.ts : m), Infinity);
+    this.events = all.filter((e) => e.ts >= cutoff).sort((a, b) => a.ts - b.ts);
+    this.eventsFrom = cutoff;
     this.offset = cur.consumed;
     this.oldSig = sig;
     this.loaded = true;

@@ -125,6 +125,23 @@ describe("UsageLedger", () => {
     usage: { inputTokens: input, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, ...(cost === undefined ? {} : { costUsd: cost }) },
   });
 
+  it("口徑版本變了（例如開始算 subagent）：這次的跳動不算用量，只換基準；之後照常累加；存檔重載後仍記得版本", async () => {
+    dir = await mkdtemp(join(tmpdir(), "aim-basis-"));
+    const file = join(dir, "u.json");
+    const withBasis = (a: AgentState, basis: number): AgentState => ({ ...a, usage: { ...a.usage!, basis } });
+    const l = new UsageLedger(file);
+    l.observe([ag("a", 1000, 5)], D1 + H);
+    l.observe([ag("a", 1100, 6)], D1 + 2 * H);
+    l.observe([withBasis(ag("a", 9000, 40), 2)], D1 + 3 * H);
+    expect(l.dailyUsage("2026-10-05")).toMatchObject({ inputTokens: 100, costUsd: 1 });
+    l.observe([withBasis(ag("a", 9200, 41), 2)], D1 + 4 * H);
+    expect(l.dailyUsage("2026-10-05")).toMatchObject({ inputTokens: 300, costUsd: 2 });
+    l.save(D1 + 4 * H);
+    const again = new UsageLedger(file);
+    again.observe([withBasis(ag("a", 9300, 42), 2)], D1 + 5 * H);
+    expect(again.dailyUsage("2026-10-05")).toMatchObject({ inputTokens: 400, costUsd: 3 });
+  });
+
   it("第一次觀察只當基準，不算增量；之後累加", () => {
     const l = new UsageLedger(null);
     l.observe([ag("a", 1000, 5)], D1 + H);

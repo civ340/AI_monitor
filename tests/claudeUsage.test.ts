@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +8,8 @@ import {
   createUsageTracker,
   encodeProjectDir,
   parseAssistantUsage,
+  SUB_QUIET_MS,
+  SUB_RECHECK_MS,
   summarizeUsage,
 } from "@server/collectors/claudeUsage.js";
 
@@ -35,10 +37,20 @@ describe("parseAssistantUsage", () => {
         outputTokens: 5,
         cacheReadTokens: 7,
         cacheCreationTokens: 11,
+        cacheWrite1hTokens: 0,
         sidechain: false,
       },
     });
     expect(JSON.stringify(r)).not.toContain(SECRET);
+  });
+
+  it("cache_creation 裡的 1 小時 TTL 寫入另外記（不超過總寫入量）", () => {
+    const r = parseAssistantUsage(
+      asst("m1", { cache_creation_input_tokens: 100, cache_creation: { ephemeral_1h_input_tokens: 80, ephemeral_5m_input_tokens: 20 } }),
+    );
+    expect(r?.usage.cacheWrite1hTokens).toBe(80);
+    const bad = parseAssistantUsage(asst("m2", { cache_creation_input_tokens: 10, cache_creation: { ephemeral_1h_input_tokens: 999 } }));
+    expect(bad?.usage.cacheWrite1hTokens).toBe(10);
   });
 
   it("非 assistant、壞 JSON、沒有 usage／id、synthetic 模型都處理得宜", () => {
@@ -126,7 +138,71 @@ describe("createTranscriptUsageReader（暫存目錄 + 增量 offset）", () => 
     file = join(root, encodeProjectDir(cwd), `${SID}.jsonl`);
   });
   afterEach(async () => {
+    vi.restoreAllMocks();
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("subagent 的 transcript（<session>/subagents/*.jsonl）也算進這個 session；之後追加的也會讀到；不合格式的檔名不讀", async () => {
+    const r = createTranscriptUsageReader(root);
+    await writeFile(file, asst("main1", { input_tokens: 10, output_tokens: 1 }) + "\n");
+    const subDir = join(root, encodeProjectDir(cwd), SID, "subagents");
+    await mkdir(subDir, { recursive: true });
+    await writeFile(join(subDir, "agent-a1.jsonl"), asst("sub1", { input_tokens: 100, output_tokens: 2 }, "claude-sonnet-4-6", { isSidechain: true }) + "\n");
+    await writeFile(join(subDir, "agent-a1.meta.json"), asst("meta", { input_tokens: 9999 }) + "\n");
+    const a = await r.read(SID, cwd);
+    expect(a.usage?.inputTokens).toBe(110);
+    expect(a.usage?.basis).toBeGreaterThan(1);
+    // context 大小只看主 session 的最後一則
+    expect(a.usage?.contextTokens).toBe(10);
+    await appendFile(join(subDir, "agent-a1.jsonl"), asst("sub2", { input_tokens: 1000 }, "claude-sonnet-4-6", { isSidechain: true }) + "\n");
+    await writeFile(join(subDir, "agent-b2.jsonl"), asst("sub3", { input_tokens: 5000 }, "claude-sonnet-4-6", { isSidechain: true }) + "\n");
+    expect((await r.read(SID, cwd)).usage?.inputTokens).toBe(6110);
+  });
+
+  it("subagent 檔被取代（變小）→ 全部重讀，不殘留舊值也不重複計算", async () => {
+    const r = createTranscriptUsageReader(root);
+    await writeFile(file, asst("main1", { input_tokens: 10 }) + "\n");
+    const subDir = join(root, encodeProjectDir(cwd), SID, "subagents");
+    await mkdir(subDir, { recursive: true });
+    const sub = join(subDir, "agent-a1.jsonl");
+    await writeFile(sub, [asst("s1", { input_tokens: 100 }), asst("s2", { input_tokens: 200 })].join("\n") + "\n");
+    expect((await r.read(SID, cwd)).usage?.inputTokens).toBe(310);
+    await writeFile(sub, asst("s9", { input_tokens: 1 }) + "\n");
+    expect((await r.read(SID, cwd)).usage?.inputTokens).toBe(11);
+  });
+
+  it("activityMs 連 subagent 一起算：subagent 在寫、主 transcript 沒動也算有活動", async () => {
+    const r = createTranscriptUsageReader(root);
+    await writeFile(file, asst("main1", { input_tokens: 10 }) + "\n");
+    await utimes(file, 1000, 1000);
+    const subDir = join(root, encodeProjectDir(cwd), SID, "subagents");
+    await mkdir(subDir, { recursive: true });
+    const sub = join(subDir, "agent-a1.jsonl");
+    await writeFile(sub, asst("s1", { input_tokens: 100 }) + "\n");
+    await utimes(sub, 5000, 5000);
+    const a = await r.read(SID, cwd);
+    expect(a.mtimeMs).toBe(1_000_000);
+    expect(a.activityMs).toBe(5_000_000);
+  });
+
+  it("安靜太久的 subagent 檔不必每次都讀；SUB_RECHECK_MS 後還是會再看一次", async () => {
+    let now = 1_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const r = createTranscriptUsageReader(root);
+    await writeFile(file, asst("main1", { input_tokens: 10 }) + "\n");
+    const subDir = join(root, encodeProjectDir(cwd), SID, "subagents");
+    await mkdir(subDir, { recursive: true });
+    const sub = join(subDir, "agent-a1.jsonl");
+    await writeFile(sub, asst("s1", { input_tokens: 100 }) + "\n");
+    expect((await r.read(SID, cwd)).usage?.inputTokens).toBe(110);
+    now += SUB_QUIET_MS - 60_000;
+    expect((await r.read(SID, cwd)).usage?.inputTokens).toBe(110);
+    now += 60_000;
+    await appendFile(sub, asst("s2", { input_tokens: 1000 }) + "\n");
+    // 已經安靜 SUB_QUIET_MS、剛看過 → 這次跳過
+    expect((await r.read(SID, cwd)).usage?.inputTokens).toBe(110);
+    now += SUB_RECHECK_MS;
+    expect((await r.read(SID, cwd)).usage?.inputTokens).toBe(1110);
   });
 
   it("找不到 transcript → 不填 usage", async () => {
