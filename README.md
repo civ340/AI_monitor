@@ -259,6 +259,9 @@ npm run build        # emits server/public/
 npm start            # server only, open http://127.0.0.1:4321
 ```
 
+If port 4321 is taken, set `AIM_PORT` (1024–65535; invalid values abort startup): `AIM_PORT=4322 npm start`.
+The `/api/open` Host/Origin allowlist and the `npm run dev` proxy follow it.
+
 ## Security
 
 - The server binds to `127.0.0.1` only — this page surfaces your work across every project, so
@@ -366,9 +369,14 @@ Settings (`config.json`, all optional; invalid values fall back to the defaults)
 - `includeProject` (boolean, default false): append the working directory's **folder name** (not the path).
 - `maxPerHour` (integer 1–60, default 6): global rolling-hour cap on messages. Agents crossing the
   threshold in the same check (or while capped) are merged into one message.
+- `quotaReserve` (integer 0–1000, default 10): when this month's remaining LINE message quota drops to
+  this number or below, only the over-budget notice is sent; at 0 remaining, all pushes pause until the
+  quota resets. The header shows a `💬 LINE 剩 N` badge (hover for details).
 
 **What leaves the machine** — one HTTPS POST to the hard-coded `https://api.line.me/v2/bot/message/push`
 with your token (as `Authorization: Bearer`), your user ID, and a text containing only: each agent's
 display name (e.g. `Claude Code`), the reason (`等你核准權限` / `等你回覆`), minutes waited, and — only if
 `includeProject` is true — the folder name. Never prompts, messages, `detail`, error text, tasks, or
 full paths. A 401/403 disables pushes until the next restart; 429/5xx/timeouts are dropped, not retried.
+Every 15 minutes it also GETs the hard-coded `…/v2/bot/message/quota` and `…/quota/consumption`
+(same token) to read the monthly quota; only the numeric `type` / `value` / `totalUsage` fields are used.

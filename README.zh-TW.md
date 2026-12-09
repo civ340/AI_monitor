@@ -241,6 +241,9 @@ npm run build        # 產出 server/public/
 npm start            # 只跑 server，開 http://127.0.0.1:4321
 ```
 
+4321 被別的程式占用時，用環境變數 `AIM_PORT` 換 port（1024–65535，不合法會直接報錯）：
+`AIM_PORT=4322 npm start`。`/api/open` 的 Host／Origin 白名單與 `npm run dev` 的 proxy 都會跟著換。
+
 ## 安全
 
 - 服務只綁 `127.0.0.1` —— 這頁會顯示你所有專案的工作內容，絕不對外。
@@ -329,9 +332,13 @@ monitor 啟動的程序（開資料夾按鈕叫起的 Explorer／VS Code）會�
 - `includeProject`（布林，預設 false）：附上工作目錄的**資料夾名**（不是完整路徑）。
 - `maxPerHour`（整數 1–60，預設 6）：全域滾動一小時的訊息上限。同一次檢查（或被上限擋住期間）
   跨過門檻的多個 agent 會合併成一則。
+- `quotaReserve`（整數 0–1000，預設 10）：本月 LINE 額度剩這麼多（含）以下時，只送「超過預算」那則；
+  剩 0 則就全部暫停，等額度恢復。標題列會顯示 `💬 LINE 剩 N`（滑上去看明細）。
 
 **會離開本機的資料** —— 對寫死的 `https://api.line.me/v2/bot/message/push` 發一次 HTTPS POST，
 內容只有你的 token（`Authorization: Bearer`）、你的 user ID，以及一段文字：各 agent 的顯示名
 （如 `Claude Code`）、原因（`等你核准權限`／`等你回覆`）、等了幾分鐘，`includeProject` 為 true 時才加資料夾名。
 絕不含 prompt、對話、`detail`、錯誤訊息、tasks 或完整路徑。收到 401/403 會停用到下次重啟；
 429/5xx/逾時直接丟掉、不重試。
+另外每 15 分鐘用同一個 token GET 寫死的 `…/v2/bot/message/quota` 與 `…/quota/consumption` 查本月額度，
+只取 `type`／`value`／`totalUsage` 這幾個數字欄位。
