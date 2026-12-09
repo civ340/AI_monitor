@@ -1,0 +1,453 @@
+schema_version: 3
+spec_slug: weekly-cost-report
+parent_spec: null
+verification_tier: 1
+mutation_threshold: null
+mutation_threshold_rationale: ''
+last_mutation_run: null
+paths_to_mutate: []
+mutation_runner: null
+spec_quality_score: null
+spec_quality_score_at: null
+ac:
+- id: AC-001
+  title: Days group into Monday–Sunday weeks with summed cost
+  type: parametric
+  test_ids:
+  - tests/weeklyCost.test.ts::test_ac_001_week_grouping
+  executable_predicate: null
+  golden_table:
+  - input:
+      days:
+      - - '2026-11-30'
+        - 1
+      - - '2026-12-01'
+        - 1
+      - - '2026-12-02'
+        - 1
+      - - '2026-12-03'
+        - 1
+      - - '2026-12-04'
+        - 1
+      - - '2026-12-05'
+        - 1
+      - - '2026-12-06'
+        - 1
+    expected:
+    - - '2026-11-30'
+      - 7
+      - false
+      - 7
+    edge: false
+    note: ''
+  - input:
+      days:
+      - - '2026-12-04'
+        - 1
+      - - '2026-12-05'
+        - 2
+      - - '2026-12-06'
+        - 3
+      - - '2026-12-07'
+        - 4
+      - - '2026-12-08'
+        - 5
+      - - '2026-12-09'
+        - 6
+    expected:
+    - - '2026-11-30'
+      - 3
+      - true
+      - 6
+    - - '2026-12-07'
+      - 3
+      - true
+      - 15
+    edge: false
+    note: ''
+  - input:
+      days: []
+    expected: []
+    edge: false
+    note: ''
+  - input:
+      days:
+      - - '2026-12-07'
+        - 0
+    expected:
+    - - '2026-12-07'
+      - 1
+      - true
+      - 0
+    edge: false
+    note: ''
+  - input:
+      days:
+      - - '2026-12-27'
+        - 2
+      - - '2026-12-28'
+        - 3
+    expected:
+    - - '2026-12-21'
+      - 1
+      - true
+      - 2
+    - - '2026-12-28'
+      - 1
+      - true
+      - 3
+    edge: false
+    note: ''
+  rubric_id: null
+  note: ''
+  pending_test: false
+  oracle_source: golden
+  oracle_evidence: Hand-computed from calendar facts (2026-11-30, 2026-12-07, 2026-12-28
+    are Mondays; 2026-12-27 is a Sunday, checked with Date.getUTCDay) and integer
+    sums; no implementation existed when the rows were written.
+  oracle_independence_waiver: null
+  input_domain: null
+  transformation: null
+  expected_relation: null
+  preconditions: []
+  observable_output: null
+  generator_hint: null
+  judgment_verdict: null
+  judged_at: null
+  judgment_evidence: null
+  judgment_subject_paths: []
+  judgment_subject_hash: null
+- id: AC-002
+  title: Week-over-week change uses average cost per covered day
+  type: parametric
+  test_ids:
+  - tests/weeklyCost.test.ts::test_ac_002_week_over_week
+  executable_predicate: null
+  golden_table:
+  - input:
+      days:
+      - - '2026-11-30'
+        - 1
+      - - '2026-12-01'
+        - 1
+      - - '2026-12-02'
+        - 1
+      - - '2026-12-03'
+        - 1
+      - - '2026-12-04'
+        - 1
+      - - '2026-12-05'
+        - 1
+      - - '2026-12-06'
+        - 1
+      - - '2026-12-07'
+        - 2
+      - - '2026-12-08'
+        - 2
+      - - '2026-12-09'
+        - 2
+    expected:
+    - - null
+      - null
+    - - 1
+      - 100
+    edge: false
+    note: ''
+  - input:
+      days:
+      - - '2026-11-30'
+        - 0
+      - - '2026-12-01'
+        - 0
+      - - '2026-12-02'
+        - 0
+      - - '2026-12-03'
+        - 0
+      - - '2026-12-04'
+        - 0
+      - - '2026-12-05'
+        - 0
+      - - '2026-12-06'
+        - 0
+      - - '2026-12-07'
+        - 3
+    expected:
+    - - null
+      - null
+    - - 3
+      - null
+    edge: false
+    note: ''
+  - input:
+      days:
+      - - '2026-11-30'
+        - 2
+      - - '2026-12-01'
+        - 2
+      - - '2026-12-02'
+        - 2
+      - - '2026-12-03'
+        - 2
+      - - '2026-12-04'
+        - 2
+      - - '2026-12-05'
+        - 2
+      - - '2026-12-06'
+        - 2
+      - - '2026-12-07'
+        - 1
+      - - '2026-12-08'
+        - 0
+    expected:
+    - - null
+      - null
+    - - -1.5
+      - -75
+    edge: false
+    note: ''
+  - input:
+      days:
+      - - '2026-11-30'
+        - 3
+      - - '2026-12-01'
+        - 3
+      - - '2026-12-02'
+        - 3
+      - - '2026-12-03'
+        - 3
+      - - '2026-12-04'
+        - 3
+      - - '2026-12-05'
+        - 3
+      - - '2026-12-06'
+        - 3
+      - - '2026-12-07'
+        - 4
+    expected:
+    - - null
+      - null
+    - - 1
+      - 33
+    edge: false
+    note: ''
+  rubric_id: null
+  note: ''
+  pending_test: false
+  oracle_source: golden
+  oracle_evidence: Hand arithmetic on per-covered-day averages (e.g. avg 3 → 4 is
+    +1/day, round(33.3)=33; avg 2 → 0.5 is −1.5, −75%); first week has no predecessor
+    so null; independent of the code.
+  oracle_independence_waiver: null
+  input_domain: null
+  transformation: null
+  expected_relation: null
+  preconditions: []
+  observable_output: null
+  generator_hint: null
+  judgment_verdict: null
+  judged_at: null
+  judgment_evidence: null
+  judgment_subject_paths: []
+  judgment_subject_hash: null
+- id: AC-003
+  title: Average per active day counts only days with cost > 0
+  type: parametric
+  test_ids:
+  - tests/weeklyCost.test.ts::test_ac_003_avg_active_day
+  executable_predicate: null
+  golden_table:
+  - input:
+      days:
+      - - '2026-12-07'
+        - 0
+      - - '2026-12-08'
+        - 3
+      - - '2026-12-09'
+        - 6
+    expected:
+    - 4.5
+    edge: false
+    note: ''
+  - input:
+      days:
+      - - '2026-12-07'
+        - 0
+      - - '2026-12-08'
+        - 0
+    expected:
+    - null
+    edge: false
+    note: ''
+  - input:
+      days:
+      - - '2026-12-07'
+        - 2
+    expected:
+    - 2
+    edge: false
+    note: ''
+  rubric_id: null
+  note: ''
+  pending_test: false
+  oracle_source: golden
+  oracle_evidence: Hand arithmetic (9 ÷ 2 active days = 4.5; no active day → null);
+    independent of the code.
+  oracle_independence_waiver: null
+  input_domain: null
+  transformation: null
+  expected_relation: null
+  preconditions: []
+  observable_output: null
+  generator_hint: null
+  judgment_verdict: null
+  judged_at: null
+  judgment_evidence: null
+  judgment_subject_paths: []
+  judgment_subject_hash: null
+- id: AC-004
+  title: Weekly budget is dailyUsd × covered days, rated by budgetLevel
+  type: parametric
+  test_ids:
+  - tests/weeklyCost.test.ts::test_ac_004_weekly_budget
+  executable_predicate: null
+  golden_table:
+  - input:
+      budget: 2
+      days:
+      - - '2026-11-30'
+        - 1
+      - - '2026-12-01'
+        - 1
+      - - '2026-12-02'
+        - 1
+      - - '2026-12-03'
+        - 1
+      - - '2026-12-04'
+        - 1
+      - - '2026-12-05'
+        - 1
+      - - '2026-12-06'
+        - 1
+    expected:
+    - - 14
+      - ok
+    edge: false
+    note: ''
+  - input:
+      budget: 2.5
+      days:
+      - - '2026-12-07'
+        - 2
+      - - '2026-12-08'
+        - 2
+      - - '2026-12-09'
+        - 2
+    expected:
+    - - 7.5
+      - warn
+    edge: false
+    note: ''
+  - input:
+      budget: 4
+      days:
+      - - '2026-12-07'
+        - 5
+      - - '2026-12-08'
+        - 5
+    expected:
+    - - 8
+      - over
+    edge: false
+    note: ''
+  - input:
+      budget: null
+      days:
+      - - '2026-12-07'
+        - 5
+    expected:
+    - - null
+      - null
+    edge: false
+    note: ''
+  rubric_id: null
+  note: ''
+  pending_test: false
+  oracle_source: golden
+  oracle_evidence: 'Hand arithmetic against the documented budgetLevel thresholds
+    (>=80% warn, >=100% over): 7/14=50% ok, 6/7.5=80% warn, 10/8=125% over; no budget
+    → null.'
+  oracle_independence_waiver: null
+  input_domain: null
+  transformation: null
+  expected_relation: null
+  preconditions: []
+  observable_output: null
+  generator_hint: null
+  judgment_verdict: null
+  judged_at: null
+  judgment_evidence: null
+  judgment_subject_paths: []
+  judgment_subject_hash: null
+- id: AC-005
+  title: Exported report has a weekly section only for more than 7 days
+  type: parametric
+  test_ids:
+  - tests/weeklyCost.test.ts::test_ac_005_report_weekly_section
+  executable_predicate: null
+  golden_table:
+  - input:
+      daysCount: 0
+    expected: false
+    edge: false
+    note: ''
+  - input:
+      daysCount: 7
+    expected: false
+    edge: false
+    note: ''
+  - input:
+      daysCount: 8
+    expected: true
+    edge: false
+    note: ''
+  - input:
+      daysCount: 30
+    expected: true
+    edge: false
+    note: ''
+  rubric_id: null
+  note: ''
+  pending_test: false
+  oracle_source: golden
+  oracle_evidence: Follows directly from the DRI's placement decision (weekly section
+    only for 30-day exports; threshold > 7 days); the heading literal "## 每週成本" is
+    fixed by this SPEC, not by code.
+  oracle_independence_waiver: null
+  input_domain: null
+  transformation: null
+  expected_relation: null
+  preconditions: []
+  observable_output: null
+  generator_hint: null
+  judgment_verdict: null
+  judged_at: null
+  judgment_evidence: null
+  judgment_subject_paths: []
+  judgment_subject_hash: null
+irreversible_decisions: []
+approval:
+  kind: human
+  content_hash: b354a5a0001c47e3d23d233075932ed16efedce477f74c67777a6bffa0734b96
+  approved_by: Levnone
+  approved_at: '2026-12-09T01:02:35Z'
+  field_hashes:
+    schema_version: 4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce
+    spec_slug: df9658924353c993dcfb934451abf4e218199ca6fc8ecaa360022e9da70c29a1
+    verification_tier: 6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b
+    irreversible_decisions: 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
+    AC-001: aa3fa300053894b4c720f49c7927ac34e8a3b9ee1ac2ce6afaef530172ce0b19
+    AC-002: 1b36df9d462687f702f8a56e86a67fc4d3ab5fdcf79ec70eb5e3be6822a158f9
+    AC-003: d10a6369373b837c5e0241217468737c292d18f40a70b41e671ad1fc982b7b67
+    AC-004: 11c6bab831c2588f33a826e65cf38da329a84f515037a824fc0e8d19e80f217d
+    AC-005: c0a96f37298faf72fa7d51dcd0693ae52581b536f36eeb5e4db53ff50251164d
+    ac_order: cfc9fb435de75930cafd810096796d10be9ac4c71f34dd372a974dea553fb9bd

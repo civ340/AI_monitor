@@ -1268,8 +1268,16 @@ body:has(.mini) {
   background: var(--panel);
   border-top: 2px solid var(--line);
 }
-.dv-projects {
+.dv-projects,
+.dv-weekly {
   margin-top: 14px;
+}
+.dv-weekly td.dv-up,
+.dv-weekly td.dv-budget-warn {
+  color: #b9770e;
+}
+.dv-weekly td.dv-budget-over {
+  color: #d03a2c;
 }
 .dv-projects td:first-child {
   max-width: 220px;

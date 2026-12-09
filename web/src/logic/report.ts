@@ -6,6 +6,7 @@ import type { DaySummary, TodaySummary } from "@shared/types";
 import { fmtDuration, fmtTokens, fmtUsd, projectName } from "./format";
 import { fmtHours, shortDate, weekdayLabel } from "./days";
 import { budgetLevel, localDateKey, todayUsage } from "./budget";
+import { fmtChange, levelLabel, weekLabel, weeklyCost } from "./weekly";
 
 export type ReportInput = {
   summary: TodaySummary;
@@ -91,6 +92,18 @@ export function buildReport({ summary, budget = null, days }: ReportInput): stri
     L.push("");
   }
 
-  L.push("---", "由 AI Monitor 自動產生。成本以 Claude Code 原生值優先，沒有時為 token 估算。", "");
+  // 每週成本：只在 7 天以上（30 天分頁匯出）時附上；7 天最多跨兩週，意義不大
+  if (days && days.length > 7) {
+    const weeks = weeklyCost(days, typeof budget === "number" && budget > 0 ? budget : null);
+    L.push("## 每週成本", "");
+    L.push("| 週 | 成本 | 每個有花費日平均 | 比上週（每天平均） | 預算 |", "| --- | --- | --- | --- | --- |");
+    for (const w of [...weeks].reverse()) {
+      const budgetCell = w.budgetUsd === null ? "—" : `${fmtUsd(w.budgetUsd)}（${levelLabel(w.level)}）`;
+      L.push(`| ${weekLabel(w)} | ${fmtUsd(w.costUsd)} | ${fmtUsd(w.avgPerActiveDay ?? undefined)} | ${fmtChange(w.change)} | ${budgetCell} |`);
+    }
+    L.push("");
+  }
+
+  L.push("---","由 AI Monitor 自動產生。成本以 Claude Code 原生值優先，沒有時為 token 估算。", "");
   return L.join("\n");
 }

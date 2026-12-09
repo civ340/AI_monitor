@@ -4,6 +4,8 @@ import { usePolled } from "./usePolled";
 import { barGeom, daysTotals, fmtHours, niceMaxHours, shortDate, showAxisLabel, weekdayLabel } from "./logic/days";
 import { fmtTokens, fmtUsd } from "./logic/format";
 import { projectRows, projectTotals } from "./logic/projects";
+import { fmtChange, levelLabel, weekLabel, weeklyCost } from "./logic/weekly";
+import { DAILY_BUDGET } from "./budget";
 
 type Props = {
   days: 7 | 30;
@@ -110,11 +112,48 @@ export default function DaysView({ days, onData }: Props) {
           )}
         </table>
       </div>
+      {days === 30 && <WeeklyTable data={data} />}
       <ProjectTable days={days} />
 
       <p className="drawer-msg">
         每天結束後，工作與等待時間會封存起來，history.jsonl 輪替也不會遺失；這個功能加上之前就已經被輪替掉的日子會是空的。成本有 Claude Code 原生值（狀態列旁路）就用原生值，否則用 token 估算，只計入 monitor 觀察到的增量。
       </p>
+    </div>
+  );
+}
+
+/** 每週（週一～週日）成本：只在 30 天分頁顯示，新的週在上 */
+function WeeklyTable({ data }: { data: DaySummary[] }) {
+  const weeks = useMemo(() => [...weeklyCost(data, DAILY_BUDGET)].reverse(), [data]);
+  if (weeks.length === 0) return null;
+  return (
+    <div className="dv-tablewrap dv-weekly">
+      <table className="dv-table">
+        <thead>
+          <tr>
+            <th>週</th>
+            <th>成本</th>
+            <th title="只算有花費的日子">每日平均</th>
+            <th title="以每天平均比較，進行中的本週也公平">比上週</th>
+            {DAILY_BUDGET !== null && <th>預算</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {weeks.map((w) => (
+            <tr key={w.weekStart}>
+              <td>{weekLabel(w)}</td>
+              <td>{fmtUsd(w.costUsd)}</td>
+              <td>{fmtUsd(w.avgPerActiveDay ?? undefined)}</td>
+              <td className={w.change && w.change.perDayUsd > 0 ? "dv-up" : undefined}>{fmtChange(w.change)}</td>
+              {DAILY_BUDGET !== null && (
+                <td className={w.level ? `dv-budget-${w.level}` : undefined}>
+                  {fmtUsd(w.budgetUsd ?? undefined)}（{levelLabel(w.level)}）
+                </td>
+              )}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
