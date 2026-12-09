@@ -1,8 +1,9 @@
 import { useEffect, useMemo } from "react";
-import type { DaySummary } from "@shared/types";
+import type { DaySummary, ProjectUsageSummary } from "@shared/types";
 import { usePolled } from "./usePolled";
 import { barGeom, daysTotals, fmtHours, niceMaxHours, shortDate, showAxisLabel, weekdayLabel } from "./logic/days";
-import { fmtUsd } from "./logic/format";
+import { fmtTokens, fmtUsd } from "./logic/format";
+import { projectRows, projectTotals } from "./logic/projects";
 
 type Props = {
   days: 7 | 30;
@@ -109,9 +110,67 @@ export default function DaysView({ days, onData }: Props) {
           )}
         </table>
       </div>
+      <ProjectTable days={days} />
+
       <p className="drawer-msg">
-        歷史只保留到 history.jsonl 與其 .1 備份（5 MB 輪替），太久以前的日子可能是空的。成本有 Claude Code 原生值（狀態列旁路）就用原生值，否則用 token 估算，只計入 monitor 觀察到的增量。
+        每天結束後，工作與等待時間會封存起來，history.jsonl 輪替也不會遺失；這個功能加上之前就已經被輪替掉的日子會是空的。成本有 Claude Code 原生值（狀態列旁路）就用原生值，否則用 token 估算，只計入 monitor 觀察到的增量。
       </p>
+    </div>
+  );
+}
+
+/** 依專案加總的成本表：哪個專案花最多 */
+function ProjectTable({ days }: { days: 7 | 30 }) {
+  const res = usePolled<ProjectUsageSummary>(() => `/api/summary/projects?days=${days}`, POLL_MS);
+  const rows = useMemo(() => (res.data ? projectRows(res.data.projects) : null), [res.data]);
+  const totals = useMemo(() => (rows && res.data ? projectTotals(rows, res.data.sessions) : null), [rows, res.data]);
+
+  if (!rows) {
+    return <p className="drawer-msg">{res.failed ? "讀不到專案統計（後端沒有回應 /api/summary/projects）" : "讀取專案統計中…"}</p>;
+  }
+  return (
+    <div className="dv-tablewrap dv-projects">
+      <table className="dv-table">
+        <thead>
+          <tr>
+            <th>專案</th>
+            <th>Session</th>
+            <th>Token</th>
+            <th>成本</th>
+            <th>占比</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.length === 0 && (
+            <tr>
+              <td colSpan={5}>這 {days} 天還沒有觀察到用量</td>
+            </tr>
+          )}
+          {rows.map((r) => (
+            <tr key={r.key}>
+              <td title={r.title}>{r.label}</td>
+              <td>{r.sessions}</td>
+              <td>{fmtTokens(r.tokens)}</td>
+              <td>{fmtUsd(r.costUsd)}</td>
+              <td>
+                <span className="dv-share" style={{ width: `${Math.max(2, r.sharePct * 0.5)}px` }} aria-hidden="true" />
+                {r.sharePct}%
+              </td>
+            </tr>
+          ))}
+        </tbody>
+        {totals && rows.length > 1 && (
+          <tfoot>
+            <tr>
+              <th>合計（{totals.projects} 個專案）</th>
+              <th>{totals.sessions}</th>
+              <th>{fmtTokens(totals.tokens)}</th>
+              <th>{fmtUsd(totals.costUsd)}</th>
+              <th />
+            </tr>
+          </tfoot>
+        )}
+      </table>
     </div>
   );
 }

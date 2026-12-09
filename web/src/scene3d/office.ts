@@ -2,11 +2,19 @@ import * as THREE from "three";
 import { type ScenePalette } from "./palette";
 import { type Character, type CharacterMats } from "./characters";
 import { layoutDesks } from "../logic/deskLayout";
-import { fmtTokens, fmtUsd, projectName } from "../logic/format";
-import { budgetLevel } from "../logic/budget";
+import { projectName } from "../logic/format";
+import { buildBoard, type BoardData } from "./board";
+import { BAR_W, buildFx, buildGroupLabel, buildLink, IconCache, LINK_SEGS, type Link } from "./fx";
+import { buildChair, buildDesk, buildLounge, buildPlant, makePoolTexture } from "./furniture";
+import { buildGameDesk, GAME_SEATS } from "./gameCorner";
+import { GAME_COUNT } from "./miniGames";
+
+export type { BoardData };
+import { hashUnit, IDLE_ROTATE_MS, idleSpots } from "../logic/lounge";
 
 /**
- * 程序化生成的低多邊形辦公室 —— 刻意不用外部 .glb：
+ * 程序化生成的低多邊形辦公室（房間組裝、走路與排位）。家具、白板、特效、電腦區各自在同目錄的模組裡。
+ * 刻意不用外部 .glb：
  * 素材檔要處理授權、離線、CSP 一堆問題，而這個場景的重點是驗證
  * 「真 3D + 主題切換 + 角色動畫」在這個專案裡跑不跑得動。
  * 想試真模型的話，scene3d/main.ts 有拖放載入 .glb 的入口。
@@ -30,26 +38,12 @@ export type Occupant = {
   mood?: Mood;
   /** context 使用率 0–1；沒有 usage 就不給（不畫能量條） */
   usage?: number;
-  /** 閒置太久，去茶水間待著 */
+  /** 閒置太久：去休閒電腦區玩電腦，或去茶水間待著（由房間依座位與輪替決定） */
   lounging?: boolean;
 };
 
 /** permission／input＝等你回覆；error＝失敗；stalled＝卡住；normal＝沒事 */
 export type Mood = "normal" | "permission" | "input" | "error" | "stalled";
-
-/** 白板內容。error＝讀不到今日摘要；loading＝還沒回來 */
-export type BoardData =
-  | { state: "loading" | "error" }
-  | {
-      state: "ok";
-      input: number;
-      output: number;
-      cacheRead: number;
-      cacheCreation: number;
-      costUsd: number;
-      /** 每日預算（美元）；undefined＝沒設，不顯示也不變色 */
-      budgetUsd?: number;
-    };
 
 /** 角色工廠。房間只負責擺位置，不管你給的是低多邊形還是動漫角色 */
 export type CharacterFactory = (ctx: {
@@ -78,6 +72,8 @@ export type Office = {
   anchorOf: (id: string, out: THREE.Vector3) => boolean;
   /** 目前所有角色的世界包圍盒，相機用它決定要退多遠才裝得下。沒人時回傳 false */
   crewBounds: (out: THREE.Box3) => boolean;
+  /** 每次重新排位（目的地可能變了）就 +1；相機只在這個數字變了才重算 crewBounds，不必每幀算 */
+  layoutVersion: () => number;
   /** 白板外框四個角的世界座標（左上、右上、右下、左下），名牌避讓用 */
   boardCorners: () => THREE.Vector3[];
   dispose: () => void;
@@ -90,8 +86,11 @@ export type Office = {
  */
 export const CAST_LAYER = 1;
 
-const ROOM_W = 14;
+/** 地板：工位那排置中佔 x −7..7；左邊多出一塊放休閒電腦區（不擺在任何專案牌前面） */
+const ROOM_W = 16.6;
 const ROOM_D = 10;
+/** 地板中心往左偏，右緣維持在 x = 7、左緣到 −9.6 */
+const ROOM_X = -1.3;
 const BOARD_SCALE = 1.3;
 const BOARD_Y = 3.4;
 /** 室內燈的暖色（鎢絲燈泡）；跟夜空的冷藍色拉開 */
@@ -139,7 +138,7 @@ export function buildOffice(palette: ScenePalette): Office {
   // ---------- 地板 ----------
   // 沒有牆：開放式的一塊地板浮在天空漸層前（背景由 useOfficeScene 畫），視角怎麼轉都不會被牆擋住
   const floor = new THREE.Mesh(new THREE.BoxGeometry(ROOM_W, 0.3, ROOM_D), mats.floor);
-  floor.position.y = -0.15;
+  floor.position.set(ROOM_X, -0.15, 0);
   floor.receiveShadow = true;
   root.add(floor);
 
@@ -174,6 +173,8 @@ export function buildOffice(palette: ScenePalette): Office {
     tiltX: number;
     /** 頭上特效：狀態圖示、能量條、冒煙。獨立於角色 group，不影響點選與取景 */
     fx: Fx;
+    /** 目前被分到哪：自己的工位、茶水間、休閒電腦區 */
+    spot: "desk" | "lounge" | "game";
   };
 
   type Fx = {
@@ -243,7 +244,15 @@ export function buildOffice(palette: ScenePalette): Office {
     setOccupants(current);
   }
 
+  /** 最近一次的名單：輪替時段換了要重新分配閒置的人，用這份重排 */
+  let lastList: Occupant[] = [];
+  let idleSlot = Math.floor(Date.now() / IDLE_ROTATE_MS);
+  let layoutRev = 0;
+  /** 上一次的電腦座位分配：還在玩的人坐回原位 */
+  let gameSeats = new Map<string, number>();
+
   function setOccupants(list: Occupant[]): void {
+    lastList = list;
     const wanted = new Set(list.map((o) => o.id));
     for (const [id, e] of entries) {
       if (!wanted.has(id)) {
@@ -281,7 +290,7 @@ export function buildOffice(palette: ScenePalette): Office {
         accentMat,
         desk,
         chair,
-        phase: hash01(o.id) * Math.PI * 2,
+        phase: hashUnit(o.id) * Math.PI * 2,
         tagY: 2.3,
         pos: new THREE.Vector2(),
         target: new THREE.Vector2(),
@@ -289,6 +298,7 @@ export function buildOffice(palette: ScenePalette): Office {
         rotY: 0,
         tiltX: 0,
         fx,
+        spot: "desk",
       });
       fresh.add(o.id);
     }
@@ -308,9 +318,11 @@ export function buildOffice(palette: ScenePalette): Office {
 
   /**
    * 常駐沿著後牆一排（同專案相鄰，專案之間留空隙），臨時的站在地毯上圍一個弧。
-   * 閒置太久的常駐改站到茶水間；回來工作時 target 變回座位，update 會讓他走回去。
+   * 閒置太久的常駐去休閒電腦區玩電腦或去茶水間（idleSpots 決定，每 IDLE_ROTATE_MS 重抽一次）；
+   * 回來工作時 target 變回座位，update 會讓他走回去。
    */
   function layout(list: Occupant[]): void {
+    layoutRev++;
     const residents = list.filter((o) => o.resident);
     const guests = list.filter((o) => !o.resident);
 
@@ -321,6 +333,8 @@ export function buildOffice(palette: ScenePalette): Office {
     const lounging = residents
       .filter((o) => o.lounging)
       .sort((a, b) => (orderOf.get(a.id) ?? 0) - (orderOf.get(b.id) ?? 0));
+    const spots = idleSpots(lounging.map((o) => o.id), idleSlot, GAME_SEATS.length, undefined, gameSeats);
+    gameSeats = spots.game;
 
     residents.forEach((o, i) => {
       const e = entries.get(o.id);
@@ -328,14 +342,23 @@ export function buildOffice(palette: ScenePalette): Office {
       const x = xOf.get(o.id) ?? 0;
       e.desk?.position.set(x, 0, -2.8);
       e.chair?.position.set(x - 0.78, 0, -1.15);
-      const k = lounging.indexOf(o);
-      if (k >= 0) {
+      const seat = spots.game.get(o.id);
+      const k = spots.lounge.indexOf(o.id);
+      if (seat !== undefined) {
+        // 休閒電腦區：站在電腦桌右邊、側身面向螢幕
+        const g = GAME_SEATS[seat]!;
+        e.target.set(g.standX, g.standZ);
+        e.homeRot = g.face;
+        e.spot = "game";
+      } else if (k >= 0) {
         // 茶水間：咖啡機前面排成兩列
         e.target.set(LOUNGE_X - 1.0 + (k % 3) * 0.85, LOUNGE_Z + 1.15 + Math.floor(k / 3) * 0.8);
         e.homeRot = 0.25 - (k % 2) * 0.5;
+        e.spot = "lounge";
       } else {
         e.target.set(x + 0.62, -0.72);
         e.homeRot = -0.22;
+        e.spot = "desk";
       }
       e.tagY = i % 2 === 0 ? 2.35 : 3.05;
     });
@@ -414,6 +437,15 @@ export function buildOffice(palette: ScenePalette): Office {
       out.expandByPoint(tmpA.set(e.target.x - 0.6, 0, e.target.y - 0.5));
       out.expandByPoint(tmpA.set(e.target.x + 0.6, 2.1, e.target.y + 0.5));
     }
+    // 有人在玩電腦時，整個電腦區都入鏡（只框他那台的話，旁邊的桌子會被切一半在畫面邊緣）
+    let gaming = false;
+    for (const id of gameSeats.keys()) if (entries.has(id)) gaming = true;
+    if (gaming) {
+      for (const g of GAME_SEATS) {
+        out.expandByPoint(tmpA.set(g.x - 0.75, 0, g.z - 0.5));
+        out.expandByPoint(tmpA.set(g.x + 0.75, 1.4, g.z + 0.5));
+      }
+    }
     // 名牌掛在頭上，構圖要把那塊也算進去，不然名牌會頂到畫面外
     out.max.y += 1.2;
     return true;
@@ -459,6 +491,14 @@ export function buildOffice(palette: ScenePalette): Office {
       // 走路：小碎步彈跳
       amp = 0.09;
       speed = 11;
+    } else if (e.spot === "game" && mood === "normal") {
+      // 打電動：身體前傾、肩膀跟著按鍵快速小晃，每隔一陣子贏了一局興奮地跳兩下
+      tiltTarget = 0.14;
+      wiggle = Math.sin(t * 9 + e.phase) * 0.035;
+      amp = 0.012;
+      speed = 7;
+      const cheer = Math.sin(t * 0.7 + e.phase * 3);
+      if (cheer > 0.94) hop = Math.abs(Math.sin(t * 13)) * 0.16;
     } else if (mood === "permission") {
       // 舉手求救：用力蹦蹦跳＋左右搖
       hop = Math.abs(Math.sin(t * 5.5 + e.phase)) * 0.26;
@@ -571,8 +611,16 @@ export function buildOffice(palette: ScenePalette): Office {
         arr[i * 3 + 1] = tmpA.y + (tmpB.y - tmpA.y) * k + Math.sin(k * Math.PI) * 0.7;
         arr[i * 3 + 2] = tmpA.z + (tmpB.z - tmpA.z) * k;
       }
-      (l.line.geometry.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
-      l.line.computeLineDistances();
+      const dist = l.distances;
+      dist[0] = 0;
+      for (let i = 1; i <= LINK_SEGS; i++) {
+        const a = (i - 1) * 3;
+        const b = i * 3;
+        dist[i] = dist[i - 1]! + Math.hypot(arr[b]! - arr[a]!, arr[b + 1]! - arr[a + 1]!, arr[b + 2]! - arr[a + 2]!);
+      }
+      const geo = l.line.geometry;
+      (geo.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
+      (geo.getAttribute("lineDistance") as THREE.BufferAttribute).needsUpdate = true;
       const working = e.occupant.activity === "working";
       const mat = l.line.material as THREE.LineDashedMaterial;
       if (working) mat.dashOffset -= dt * 0.9;
@@ -601,6 +649,16 @@ export function buildOffice(palette: ScenePalette): Office {
   const lounge = buildLounge();
   lounge.group.position.set(LOUNGE_X, 0, LOUNGE_Z);
   root.add(lounge.group);
+
+  // 休閒電腦區：左前方地毯旁一排電腦桌，螢幕轉向預設相機，
+  // 閒置的人會走過來玩；沒人時螢幕是待機畫面、不重畫
+  const gameDesks = GAME_SEATS.map((g, i) => {
+    const d = buildGameDesk(mats, i);
+    d.group.position.set(g.x, 0, g.z);
+    d.group.rotation.y = g.rot;
+    root.add(d.group);
+    return d;
+  });
 
   // 白板：今日 token 與成本，立在地板後緣右側（沒有牆可貼，所以 buildBoard 自帶支架）
   const board = buildBoard(BOARD_Y / BOARD_SCALE);
@@ -639,6 +697,8 @@ export function buildOffice(palette: ScenePalette): Office {
     // 白天收起吊燈：開放場景裡從天空垂下來的燈很突兀。只藏外觀，光源留在場景裡（強度 0），
     // 光源數量不變，換主題時才不會觸發材質重新編譯
     for (const g of pendantGroups) for (const c of g.children) if (!(c instanceof THREE.Light)) c.visible = level > 0;
+    board.setDim(level);
+    lounge.setDim(level);
   }
   setLamps(palette.lamps);
 
@@ -649,6 +709,7 @@ export function buildOffice(palette: ScenePalette): Office {
     pick,
     anchorOf,
     crewBounds,
+    layoutVersion: () => layoutRev,
     boardCorners: () => {
       board.group.updateMatrixWorld(true);
       return [[-1.8, 1.1], [1.8, 1.1], [1.8, -1.1], [-1.8, -1.1]].map(([x, y]) =>
@@ -659,8 +720,22 @@ export function buildOffice(palette: ScenePalette): Office {
     update(t) {
       const dt = Math.min(0.1, Math.max(0, t - lastT));
       lastT = t;
+      // 輪替時段換了：重新抽誰去玩電腦、誰去茶水間（setOccupants 只在狀態變化時才會被呼叫）
+      const slot = Math.floor(Date.now() / IDLE_ROTATE_MS);
+      if (slot !== idleSlot) {
+        idleSlot = slot;
+        layout(lastList);
+      }
       for (const e of entries.values()) stepEntry(e, t, dt);
       updateLinks(t, dt);
+      // 有人坐定在那台電腦前才跑遊戲畫面
+      const playing = new Set<number>();
+      for (const [id, seat] of gameSeats) {
+        const e = entries.get(id);
+        if (e && e.spot === "game" && e.pos.distanceTo(e.target) < 0.3) playing.add(seat);
+      }
+      // 每台跑哪個遊戲隨輪替時段換：大家都從最左邊那台坐起，不換的話永遠只看得到同一個遊戲
+      gameDesks.forEach((d, i) => d.draw(t, playing.has(i), (i + idleSlot) % GAME_COUNT));
       const glow = mats.screen.userData.baseGlow as number;
       mats.screen.emissiveIntensity = glow * (0.88 + Math.sin(t * 2.4) * 0.12);
     },
@@ -674,6 +749,7 @@ export function buildOffice(palette: ScenePalette): Office {
       icons.dispose();
       board.dispose();
       lounge.dispose();
+      for (const d of gameDesks) d.dispose();
       root.traverse((o) => {
         const mesh = o as THREE.Mesh;
         if (mesh.isMesh) mesh.geometry.dispose();
@@ -695,440 +771,18 @@ export function buildOffice(palette: ScenePalette): Office {
   };
 }
 
-// ---------- 茶水間 / 走路 / 特效的常數 ----------
+// ---------- 茶水間 / 走路的常數（電腦區見 gameCorner.ts、特效見 fx.ts） ----------
 /** 茶水間吧台的位置（房間右前方，不擋後排工位） */
 const LOUNGE_X = 5.4;
 const LOUNGE_Z = -0.1;
 /** 走路速度（單位／秒） */
 const WALK_SPEED = 2.2;
-/** 能量條滿格寬度 */
-const BAR_W = 0.8;
-const LINK_SEGS = 20;
-
 /** 兩個角度之間最短的差（弧度），用來平滑轉身 */
 function angleDiff(from: number, to: number): number {
   let d = (to - from) % (Math.PI * 2);
   if (d > Math.PI) d -= Math.PI * 2;
   if (d < -Math.PI) d += Math.PI * 2;
   return d;
-}
-
-const UI_FONT = '"Baloo 2", "Nunito", "Microsoft JhengHei", "PingFang TC", sans-serif';
-
-function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
-  const c = document.createElement("canvas");
-  c.width = w;
-  c.height = h;
-  const ctx = c.getContext("2d");
-  if (!ctx) throw new Error("2d context unavailable");
-  return [c, ctx];
-}
-
-function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
-}
-
-function toTexture(c: HTMLCanvasElement): THREE.CanvasTexture {
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
-  return tex;
-}
-
-/** 頭上圖示的貼圖快取：每種只畫一次，整個房間共用 */
-class IconCache {
-  private map = new Map<string, THREE.CanvasTexture>();
-
-  get(kind: string): THREE.CanvasTexture {
-    let t = this.map.get(kind);
-    if (!t) {
-      t = toTexture(drawIcon(kind));
-      this.map.set(kind, t);
-    }
-    return t;
-  }
-
-  dispose(): void {
-    for (const t of this.map.values()) t.dispose();
-    this.map.clear();
-  }
-}
-
-function drawIcon(kind: string): HTMLCanvasElement {
-  const S = 128;
-  const [c, ctx] = makeCanvas(S, S);
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  if (kind === "permission") {
-    // 醒目的紅橘圓章＋白色驚嘆號
-    ctx.fillStyle = "#fff";
-    ctx.beginPath();
-    ctx.arc(64, 64, 58, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#ff5a3c";
-    ctx.beginPath();
-    ctx.arc(64, 64, 50, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#fff";
-    ctx.font = `700 88px ${UI_FONT}`;
-    ctx.fillText("!", 64, 70);
-  } else if (kind === "input") {
-    // 溫和的藍色對話泡泡＋三個點
-    ctx.fillStyle = "#fff";
-    roundRect(ctx, 8, 14, 112, 76, 30);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(34, 84);
-    ctx.lineTo(28, 118);
-    ctx.lineTo(62, 88);
-    ctx.fill();
-    ctx.strokeStyle = "#5aa9ff";
-    ctx.lineWidth = 6;
-    roundRect(ctx, 10, 16, 108, 72, 28);
-    ctx.stroke();
-    ctx.fillStyle = "#5aa9ff";
-    for (const x of [38, 64, 90]) {
-      ctx.beginPath();
-      ctx.arc(x, 52, 8, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else if (kind === "error") {
-    ctx.fillStyle = "#fff";
-    ctx.beginPath();
-    ctx.arc(64, 64, 58, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#c63d3d";
-    ctx.beginPath();
-    ctx.arc(64, 64, 50, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = "#fff";
-    ctx.lineWidth = 12;
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.moveTo(44, 44);
-    ctx.lineTo(84, 84);
-    ctx.moveTo(84, 44);
-    ctx.lineTo(44, 84);
-    ctx.stroke();
-  } else if (kind === "stalled") {
-    // 黃色標牌＋zzz
-    ctx.fillStyle = "#fff";
-    roundRect(ctx, 4, 24, 120, 80, 28);
-    ctx.fill();
-    ctx.fillStyle = "#ffc83d";
-    roundRect(ctx, 10, 30, 108, 68, 24);
-    ctx.fill();
-    ctx.fillStyle = "#6b4a12";
-    ctx.font = `700 52px ${UI_FONT}`;
-    ctx.fillText("zzz…", 64, 66);
-  } else {
-    // puff：柔邊灰煙團
-    const g = ctx.createRadialGradient(64, 64, 4, 64, 64, 60);
-    g.addColorStop(0, "rgba(90,84,96,0.95)");
-    g.addColorStop(1, "rgba(90,84,96,0)");
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, S, S);
-  }
-  return c;
-}
-
-/** 頭上特效：狀態圖示、context 能量條、冒煙。全是 sprite，永遠面向鏡頭 */
-function buildFx(icons: IconCache): {
-  group: THREE.Group;
-  icon: THREE.Sprite;
-  iconMat: THREE.SpriteMaterial;
-  iconKind: string;
-  barBg: THREE.Sprite;
-  barFill: THREE.Sprite;
-  puffs: THREE.Sprite[];
-  mats: THREE.SpriteMaterial[];
-} {
-  const group = new THREE.Group();
-  const mats: THREE.SpriteMaterial[] = [];
-  const mk = (opts: THREE.SpriteMaterialParameters): THREE.SpriteMaterial => {
-    const m = new THREE.SpriteMaterial({ transparent: true, depthWrite: false, fog: false, ...opts });
-    mats.push(m);
-    return m;
-  };
-
-  const iconMat = mk({ depthTest: false });
-  const icon = new THREE.Sprite(iconMat);
-  icon.renderOrder = 20;
-  icon.visible = false;
-  group.add(icon);
-
-  const barBg = new THREE.Sprite(mk({ color: 0x3a2f2a, opacity: 0.6, depthTest: false }));
-  barBg.center.set(0, 0.5);
-  barBg.position.set(-BAR_W / 2 - 0.03, 2.3, 0);
-  barBg.scale.set(BAR_W + 0.06, 0.13, 1);
-  barBg.renderOrder = 18;
-  barBg.visible = false;
-  group.add(barBg);
-
-  const barFill = new THREE.Sprite(mk({ color: 0x5ccf8a, depthTest: false }));
-  barFill.center.set(0, 0.5);
-  barFill.position.set(-BAR_W / 2, 2.3, 0.01);
-  barFill.scale.set(BAR_W, 0.08, 1);
-  barFill.renderOrder = 19;
-  barFill.visible = false;
-  group.add(barFill);
-
-  const puffs: THREE.Sprite[] = [];
-  for (let i = 0; i < 3; i++) {
-    const p = new THREE.Sprite(mk({ map: icons.get("puff"), depthTest: false }));
-    p.renderOrder = 17;
-    p.visible = false;
-    group.add(p);
-    puffs.push(p);
-  }
-  return { group, icon, iconMat, iconKind: "", barBg, barFill, puffs, mats };
-}
-
-type Link = { line: THREE.Line; positions: Float32Array };
-
-function buildLink(accent: number): Link {
-  const positions = new Float32Array((LINK_SEGS + 1) * 3);
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  const mat = new THREE.LineDashedMaterial({
-    color: accent,
-    dashSize: 0.16,
-    gapSize: 0.12,
-    transparent: true,
-    opacity: 0.6,
-    depthWrite: false,
-  });
-  const line = new THREE.Line(geo, mat);
-  // 頂點每幀都在動，內建的包圍球會過期，直接關掉裁切
-  line.frustumCulled = false;
-  return { line, positions };
-}
-
-/** 地上的專案牌 */
-function buildGroupLabel(name: string, width: number): { mesh: THREE.Mesh; tex: THREE.CanvasTexture } {
-  const H = 0.55;
-  const [c, ctx] = makeCanvas(Math.round(width * 200), Math.round(H * 200));
-  ctx.fillStyle = "rgba(255,250,245,0.9)";
-  roundRect(ctx, 4, 4, c.width - 8, c.height - 8, 30);
-  ctx.fill();
-  ctx.strokeStyle = "#e8a98a";
-  ctx.lineWidth = 6;
-  ctx.stroke();
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = "#4a3b34";
-  let size = 56;
-  ctx.font = `700 ${size}px ${UI_FONT}`;
-  while (ctx.measureText(name).width > c.width - 70 && size > 20) {
-    size -= 4;
-    ctx.font = `700 ${size}px ${UI_FONT}`;
-  }
-  ctx.fillText(name, c.width / 2, c.height / 2 + 3);
-  const tex = toTexture(c);
-  const mesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(width, H),
-    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false }),
-  );
-  return { mesh, tex };
-}
-
-/** 茶水間：吧台＋咖啡機＋腳墊＋招牌 */
-function buildLounge(): { group: THREE.Group; dispose: () => void } {
-  const group = new THREE.Group();
-  const own: THREE.Material[] = [];
-  const mat = (color: number, extra: THREE.MeshStandardMaterialParameters = {}): THREE.MeshStandardMaterial => {
-    const m = new THREE.MeshStandardMaterial({ color, roughness: 0.7, ...extra });
-    own.push(m);
-    return m;
-  };
-  const wood = mat(0xc9a07c);
-  const top = mat(0xf2ebe4);
-  const red = mat(0xd96a5b, { roughness: 0.4 });
-  const dark = mat(0x3d3540, { roughness: 0.5 });
-  const cup = mat(0xfffaf5);
-  const mat2 = mat(0xffd9c0, { roughness: 1 });
-
-  const add = (geo: THREE.BufferGeometry, m: THREE.Material, x: number, y: number, z: number): THREE.Mesh => {
-    const mesh = new THREE.Mesh(geo, m);
-    mesh.position.set(x, y, z);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    group.add(mesh);
-    return mesh;
-  };
-  add(new THREE.BoxGeometry(2.0, 0.95, 0.8), wood, 0, 0.475, 0);
-  add(new THREE.BoxGeometry(2.1, 0.07, 0.9), top, 0, 0.985, 0);
-  // 咖啡機
-  add(new THREE.BoxGeometry(0.56, 0.7, 0.46), red, -0.45, 1.37, -0.05);
-  add(new THREE.BoxGeometry(0.62, 0.1, 0.5), dark, -0.45, 1.77, -0.05);
-  add(new THREE.BoxGeometry(0.34, 0.07, 0.1), dark, -0.45, 1.33, 0.2);
-  add(new THREE.CylinderGeometry(0.1, 0.08, 0.17, 14), cup, -0.45, 1.1, 0.22);
-  // 桌上的杯子
-  add(new THREE.CylinderGeometry(0.09, 0.07, 0.15, 14), cup, 0.25, 1.1, 0.1);
-  add(new THREE.CylinderGeometry(0.09, 0.07, 0.15, 14), cup, 0.55, 1.1, -0.1);
-  // 腳墊：人站的地方
-  const pad = add(new THREE.CylinderGeometry(1.35, 1.35, 0.03, 32), mat2, -0.1, 0.015, 1.25);
-  pad.castShadow = false;
-
-  const [c, ctx] = makeCanvas(320, 96);
-  ctx.fillStyle = "#fffaf5";
-  roundRect(ctx, 4, 4, 312, 88, 24);
-  ctx.fill();
-  ctx.strokeStyle = "#d9a07c";
-  ctx.lineWidth = 6;
-  ctx.stroke();
-  ctx.fillStyle = "#4a3b34";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.font = `700 50px ${UI_FONT}`;
-  ctx.fillText("茶水間", 160, 52);
-  const tex = toTexture(c);
-  const signMat = new THREE.MeshBasicMaterial({ map: tex, transparent: true });
-  own.push(signMat);
-  const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 0.36), signMat);
-  sign.position.set(0.1, 0.55, 0.405);
-  group.add(sign);
-
-  return {
-    group,
-    dispose() {
-      group.traverse((o) => {
-        const mesh = o as THREE.Mesh;
-        if (mesh.isMesh) mesh.geometry.dispose();
-      });
-      for (const m of own) m.dispose();
-      tex.dispose();
-    },
-  };
-}
-
-/** 白板：CanvasTexture 畫今日 token 與成本，draw() 可重複呼叫 */
-/** standHeight：白板中心離地多高（白板自己的座標單位），支架從板子下緣一路撐到地面 */
-function buildBoard(standHeight: number): { group: THREE.Group; draw: (d: BoardData) => void; dispose: () => void } {
-  const group = new THREE.Group();
-  const W = 768;
-  const H = 440;
-  const [canvas, ctx] = makeCanvas(W, H);
-  const tex = toTexture(canvas);
-
-  const frameMat = new THREE.MeshStandardMaterial({ color: 0xb9a89c, roughness: 0.5, metalness: 0.3 });
-  const faceMat = new THREE.MeshStandardMaterial({
-    map: tex,
-    roughness: 0.85,
-    // 夜裡房間暗，白板還是要看得清楚：自發光吃同一張貼圖
-    emissive: new THREE.Color(0xffffff),
-    emissiveMap: tex,
-    emissiveIntensity: 0.28,
-  });
-  const frame = new THREE.Mesh(new THREE.BoxGeometry(3.6, 2.2, 0.1), frameMat);
-  frame.castShadow = true;
-  group.add(frame);
-  const face = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 2.0), faceMat);
-  face.position.z = 0.06;
-  group.add(face);
-  const tray = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.07, 0.16), frameMat);
-  tray.position.set(0, -1.14, 0.1);
-  group.add(tray);
-  // 支架：兩根腳從板子下緣撐到地面，底下加橫向腳座才站得穩
-  const legLen = standHeight - 1.1;
-  for (const x of [-1.45, 1.45]) {
-    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.1, legLen, 0.1), frameMat);
-    leg.position.set(x, -1.1 - legLen / 2, -0.02);
-    leg.castShadow = true;
-    group.add(leg);
-    const foot = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.06, 0.9), frameMat);
-    foot.position.set(x, -standHeight + 0.03, -0.02);
-    foot.castShadow = true;
-    group.add(foot);
-  }
-
-  function draw(d: BoardData): void {
-    ctx.clearRect(0, 0, W, H);
-    ctx.fillStyle = "#fffdf8";
-    ctx.fillRect(0, 0, W, H);
-    ctx.textBaseline = "alphabetic";
-    ctx.textAlign = "left";
-    ctx.fillStyle = "#ff8a6b";
-    ctx.font = `700 46px ${UI_FONT}`;
-    ctx.fillText("今日用量", 40, 76);
-    // 接在標題實際寬度後面：字型 fallback 不同時標題寬度會變，寫死座標會疊字
-    const titleEnd = 40 + ctx.measureText("今日用量").width;
-    ctx.fillStyle = "#b9a89c";
-    ctx.font = `600 24px ${UI_FONT}`;
-    ctx.fillText("原生值優先", titleEnd + 14, 74);
-    ctx.fillStyle = "#e8d9cc";
-    ctx.fillRect(40, 96, W - 80, 4);
-
-    if (d.state !== "ok") {
-      ctx.fillStyle = "#8a756a";
-      ctx.font = `700 48px ${UI_FONT}`;
-      ctx.textAlign = "center";
-      ctx.fillText(d.state === "loading" ? "讀取中…" : "讀不到", W / 2, 260);
-    } else {
-      const total = d.input + d.output + d.cacheRead + d.cacheCreation;
-      ctx.fillStyle = "#4a3b34";
-      ctx.font = `700 120px ${UI_FONT}`;
-      ctx.fillText(fmtTokens(total), 40, 220);
-      const w = ctx.measureText(fmtTokens(total)).width;
-      ctx.fillStyle = "#8a756a";
-      ctx.font = `600 34px ${UI_FONT}`;
-      ctx.fillText("tokens", 56 + w, 220);
-
-      const lvl = budgetLevel(d.costUsd, d.budgetUsd ?? null);
-      ctx.fillStyle = lvl === "over" ? "#d8453a" : lvl === "warn" ? "#f08a24" : "#2f9c8a";
-      ctx.font = `700 64px ${UI_FONT}`;
-      ctx.fillText(fmtUsd(d.costUsd), 40, 304);
-      let costEnd = 40 + ctx.measureText(fmtUsd(d.costUsd)).width;
-      if (d.budgetUsd !== undefined) {
-        const suffix = ` / $${Number.isInteger(d.budgetUsd) ? d.budgetUsd : d.budgetUsd.toFixed(2)}`;
-        ctx.font = `600 36px ${UI_FONT}`;
-        ctx.fillText(suffix, costEnd, 304);
-        costEnd += ctx.measureText(suffix).width;
-      }
-      ctx.fillStyle = "#8a756a";
-      ctx.font = `600 28px ${UI_FONT}`;
-      ctx.fillText("成本", costEnd + 16, 302);
-
-      const rows: [string, number, string][] = [
-        ["輸入", d.input, "#ff8a6b"],
-        ["輸出", d.output, "#4bb8a9"],
-        ["快取讀", d.cacheRead, "#7aa7ff"],
-        ["快取寫", d.cacheCreation, "#c79bff"],
-      ];
-      rows.forEach(([label, n, color], i) => {
-        const x = 40 + i * 176;
-        ctx.fillStyle = color;
-        ctx.fillRect(x, 340, 150, 8);
-        ctx.fillStyle = "#8a756a";
-        ctx.font = `600 24px ${UI_FONT}`;
-        ctx.fillText(label, x, 380);
-        ctx.fillStyle = "#4a3b34";
-        ctx.font = `700 34px ${UI_FONT}`;
-        ctx.fillText(fmtTokens(n), x, 418);
-      });
-    }
-    tex.needsUpdate = true;
-  }
-  draw({ state: "loading" });
-
-  return {
-    group,
-    draw,
-    dispose() {
-      frame.geometry.dispose();
-      face.geometry.dispose();
-      tray.geometry.dispose();
-      frameMat.dispose();
-      faceMat.dispose();
-      tex.dispose();
-    },
-  };
 }
 
 /** 臨時人力站在地毯前緣的弧線上，不佔工位也不擋住後排 */
@@ -1138,146 +792,4 @@ function floorSpot(i: number, n: number): [number, number] {
   return [1 + Math.cos(a) * 3.0, 1.8 + Math.sin(a) * 1.25];
 }
 
-/** id → 0..1 的穩定值，用來錯開動畫相位；同一個 agent 每次都拿到同一個相位 */
-function hash01(id: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < id.length; i++) {
-    h ^= id.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return ((h >>> 0) % 1000) / 1000;
-}
 
-function buildDesk(mats: Record<string, THREE.MeshStandardMaterial>, poolMat: THREE.Material): THREE.Group {
-  const g = new THREE.Group();
-
-  // 地板光暈：在座位那一側（桌子前方），人坐的地方最亮
-  const pool = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 2.8), poolMat);
-  pool.rotation.x = -Math.PI / 2;
-  pool.position.set(0.2, 0.012, 1.1);
-  pool.renderOrder = 1;
-  g.add(pool);
-
-  const top = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.12, 1.3), mats.desk);
-  top.position.y = 0.78;
-  top.castShadow = true;
-  top.receiveShadow = true;
-  g.add(top);
-
-  for (const [dx, dz] of [
-    [-1.15, -0.5],
-    [1.15, -0.5],
-    [-1.15, 0.5],
-    [1.15, 0.5],
-  ] as const) {
-    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.78, 12), mats.metal);
-    leg.position.set(dx, 0.39, dz);
-    leg.castShadow = true;
-    g.add(leg);
-  }
-
-  const stand = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.16, 0.28, 16), mats.metal);
-  stand.position.set(0, 0.98, -0.3);
-  g.add(stand);
-
-  const bezel = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.92, 0.08), mats.metal);
-  bezel.position.set(0, 1.58, -0.3);
-  bezel.castShadow = true;
-  g.add(bezel);
-
-  const screen = new THREE.Mesh(new THREE.PlaneGeometry(1.36, 0.78), mats.screen);
-  screen.position.set(0, 1.58, -0.25);
-  g.add(screen);
-
-  const keyboard = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.05, 0.32), mats.metal);
-  keyboard.position.set(0, 0.87, 0.25);
-  g.add(keyboard);
-
-  const mug = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.22, 16), mats.face);
-  mug.position.set(0.95, 0.95, 0.2);
-  mug.castShadow = true;
-  g.add(mug);
-
-  // 桌燈：左後角，燈臂往前彎、燈罩朝下照著鍵盤
-  const lampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.15, 0.05, 16), mats.metal);
-  lampBase.position.set(-1.0, 0.865, -0.35);
-  g.add(lampBase);
-  const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.7, 8), mats.metal);
-  arm.position.set(-1.0, 1.2, -0.25);
-  arm.rotation.x = 0.3;
-  g.add(arm);
-  const shade = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.22, 16, 1, true), mats.metal);
-  shade.position.set(-1.0, 1.52, -0.08);
-  shade.rotation.x = 0.5;
-  g.add(shade);
-  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 8), mats.lampBulb);
-  bulb.position.set(-1.0, 1.47, -0.05);
-  g.add(bulb);
-
-  return g;
-}
-
-/** 放射漸層：中心白、往外透明。給地板光暈與吊燈光暈共用 */
-function makePoolTexture(): THREE.Texture {
-  const [canvas, ctx] = makeCanvas(128, 128);
-  const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
-  g.addColorStop(0, "rgba(255,255,255,1)");
-  g.addColorStop(0.45, "rgba(255,255,255,0.45)");
-  g.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 128, 128);
-  return toTexture(canvas);
-}
-
-function buildChair(
-  mats: Record<string, THREE.MeshStandardMaterial>,
-  accent: THREE.MeshStandardMaterial,
-): THREE.Group {
-  const g = new THREE.Group();
-
-  const seat = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.12, 0.68), accent);
-  seat.position.y = 0.52;
-  seat.castShadow = true;
-  g.add(seat);
-
-  const back = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.7, 0.12), accent);
-  back.position.set(0, 0.9, -0.3);
-  back.castShadow = true;
-  g.add(back);
-
-  const post = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.46, 12), mats.metal);
-  post.position.y = 0.25;
-  g.add(post);
-
-  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.46, 0.07, 5), mats.metal);
-  base.position.y = 0.05;
-  base.castShadow = true;
-  g.add(base);
-
-  return g;
-}
-
-function buildPlant(mats: Record<string, THREE.MeshStandardMaterial>): THREE.Group {
-  const g = new THREE.Group();
-
-  const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.26, 0.5, 18), mats.pot);
-  pot.position.y = 0.25;
-  pot.castShadow = true;
-  g.add(pot);
-
-  const leaves: [number, number, number, number][] = [
-    [0, 0.95, 0, 0.46],
-    [-0.3, 0.78, 0.12, 0.34],
-    [0.28, 0.82, -0.1, 0.3],
-    [0.05, 1.28, 0.05, 0.28],
-  ];
-  for (const [x, y, z, r] of leaves) {
-    const leaf = new THREE.Mesh(new THREE.SphereGeometry(r, 18, 14), mats.leaf);
-    leaf.position.set(x, y, z);
-    leaf.scale.set(1, 1.25, 1);
-    leaf.castShadow = true;
-    g.add(leaf);
-  }
-
-  return g;
-}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentState } from "@shared/types";
+import { STALL_MS } from "@shared/stall";
 import { useAgentStore } from "./useAgentStream";
 import { displayName } from "./agentStyle";
 import { alertsForChange, titleWithCount, waitingCount, type AlertKind } from "./logic/notify";
@@ -108,7 +109,7 @@ export function playChime(kind: AlertKind, delaySec = 0): void {
   if (kind === "permission" || kind === "reminder") {
     beep(c, 880, t, 0.14, "triangle", 0.22);
     beep(c, 1175, t + 0.16, 0.22, "triangle", 0.22);
-  } else if (kind === "context" || kind === "budget") {
+  } else if (kind === "context" || kind === "budget" || kind === "stalled") {
     // 比 input 更低、兩聲下行的短音：提醒但不急迫
     beep(c, 523, t, 0.16, "sine", 0.16);
     beep(c, 392, t + 0.18, 0.3, "sine", 0.16);
@@ -125,6 +126,9 @@ function notifyDesktop(agent: AgentState, kind: AlertKind): void {
   if (kind === "context") {
     title = `${who} 的 context 快滿了`;
     body = [project, `已用 ${contextPercent(agent)}%`].filter(Boolean).join(" · ");
+  } else if (kind === "stalled") {
+    title = `${who} 好像卡住了`;
+    body = [project, `超過 ${Math.round(STALL_MS / 60_000)} 分鐘沒有動靜，回去看看吧`].filter(Boolean).join(" · ");
   } else if (kind === "reminder") {
     const mins = Math.round(WAIT_REMIND_MS / 60_000);
     title = `${who} 已經等你 ${mins} 分鐘了`;
@@ -133,7 +137,8 @@ function notifyDesktop(agent: AgentState, kind: AlertKind): void {
     title = kind === "permission" ? `${who} 需要你核准權限` : `${who} 在等你下一步`;
     body = [project, agent.detail].filter(Boolean).join(" · ") || "回去看看吧";
   }
-  showNotification(title, body, `aim-${agent.id}${kind === "context" ? "-ctx" : kind === "reminder" ? "-remind" : ""}`);
+  const suffix = kind === "context" ? "-ctx" : kind === "reminder" ? "-remind" : kind === "stalled" ? "-stall" : "";
+  showNotification(title, body, `aim-${agent.id}${suffix}`);
 }
 
 function showNotification(title: string, body: string, tag: string): void {

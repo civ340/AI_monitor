@@ -1,7 +1,8 @@
 import type { AgentState } from "@shared/types";
+import { stalledResident } from "@shared/stall";
 import { contextLevel } from "./context";
 
-export type AlertKind = "permission" | "input" | "context" | "budget" | "reminder";
+export type AlertKind = "permission" | "input" | "context" | "budget" | "reminder" | "stalled";
 
 /**
  * 這次狀態變化要不要通知，要的話是哪一種。只在「轉換進入」waiting 時觸發一次：
@@ -31,6 +32,13 @@ export function contextAlertFor(prev: AgentState | undefined, next: AgentState):
 }
 
 /**
+ * 「轉換進入」疑似卡住才通知：之前在場且不算卡住、現在算（規則見 shared/stall.ts，與 LINE 推播共用）。
+ */
+export function stalledAlertFor(prev: AgentState | undefined, next: AgentState): boolean {
+  return !!prev && stalledResident(next) && !stalledResident(prev);
+}
+
+/**
  * store 前後兩份狀態之間，該通知哪些 agent。
  * 沒 hydrated、或這次變動是「連線後第一份 snapshot」（silentSync 變了）時一律不通知：
  * 那是同步狀態，不是轉換 —— server 重啟時不能把 permission 通知再重發一遍。
@@ -47,6 +55,7 @@ export function alertsForChange(
     const kind = alertFor(before, agent);
     if (kind) out.push({ agent, kind });
     if (contextAlertFor(before, agent)) out.push({ agent, kind: "context" });
+    if (stalledAlertFor(before, agent)) out.push({ agent, kind: "stalled" });
   }
   return out;
 }

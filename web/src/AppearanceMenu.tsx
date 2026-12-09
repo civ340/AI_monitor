@@ -30,7 +30,10 @@ export default function AppearanceMenu({
       if (root.current && !root.current.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key !== "Escape") return;
+      // 標記已處理：同一次 Esc 不要再被 App 的快捷鍵拿去關時間軸
+      e.preventDefault();
+      setOpen(false);
     };
     document.addEventListener("pointerdown", onDown);
     document.addEventListener("keydown", onKey);
@@ -56,7 +59,7 @@ export default function AppearanceMenu({
       </button>
       {open && (
         <div className="appearance-panel" role="group" aria-label="外觀設定">
-          <p className="appearance-title">主題</p>
+          <p className="appearance-title">主題 <kbd>T</kbd></p>
           <div className="appearance-grid">
             {themes.map((t) => (
               <button key={t.id} type="button" className="tool" aria-pressed={theme === t.id} onClick={() => onTheme(t.id)}>
@@ -64,7 +67,7 @@ export default function AppearanceMenu({
               </button>
             ))}
           </div>
-          <p className="appearance-title">場景</p>
+          <p className="appearance-title">場景 <kbd>S</kbd></p>
           <div className="appearance-grid">
             {scenes.map((s) => (
               <button key={s.id} type="button" className="tool" aria-pressed={scene === s.id} onClick={() => onScene(s.id)}>

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { AnimatePresence } from "motion/react";
-import type { AgentState, TodaySummary } from "@shared/types";
+import type { AgentState, LineStatus, TodaySummary } from "@shared/types";
 import { connectAgentStream, useAgentList, useAgentStore } from "./useAgentStream";
 import MiniView from "./MiniView";
 import AppearanceMenu from "./AppearanceMenu";
@@ -10,6 +10,8 @@ import WaitQueue from "./WaitQueue";
 import TaskPanel from "./TaskPanel";
 import Timeline from "./Timeline";
 import { todayUsage } from "./logic/budget";
+import { lineBadge } from "./logic/lineQuota";
+import { nextId, SHORTCUT_HINT, shortcutFor } from "./logic/shortcuts";
 import { useAlerts } from "./alerts";
 import { usePolled } from "./usePolled";
 
@@ -80,6 +82,8 @@ export default function App() {
   };
   // 今日摘要常駐輪詢：白板每天都要看，時間軸抽屜也吃同一份
   const summary = usePolled<TodaySummary>(() => "/api/summary/today", 30_000);
+  // 後端 15 分鐘才查一次額度，這裡 5 分鐘拿一次就夠
+  const line = lineBadge(usePolled<LineStatus>(() => "/api/line/status", 5 * 60_000).data);
   const alerts = useAlerts(agents, todayUsage(summary.data)?.costUsd);
 
   useEffect(() => connectAgentStream(), []);
@@ -101,6 +105,56 @@ export default function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  const openMini = (): void => {
+    window.open("/?mini", "aim-mini", "width=360,height=520");
+  };
+
+  // 鍵盤快捷鍵（只在完整視圖）。動作走 ref，listener 只掛一次
+  const keyActions = useRef({ theme, sceneId, openId, showTimeline, setTheme, setScene, toggleFull, openMini });
+  keyActions.current = { theme, sceneId, openId, showTimeline, setTheme, setScene, toggleFull, openMini };
+  useEffect(() => {
+    if (MINI) return;
+    const onKey = (e: KeyboardEvent): void => {
+      const action = shortcutFor({
+        key: e.key,
+        defaultPrevented: e.defaultPrevented,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        repeat: e.repeat,
+        isComposing: e.isComposing,
+        target: e.target as HTMLElement | null,
+      });
+      if (!action) return;
+      const k = keyActions.current;
+      switch (action) {
+        case "theme":
+          k.setTheme(nextId(THEMES, k.theme));
+          break;
+        case "scene":
+          k.setScene(nextId(SCENES, k.sceneId));
+          break;
+        case "today":
+          setShowTimeline((v) => !v);
+          break;
+        case "mini":
+          k.openMini();
+          break;
+        case "fullscreen":
+          if (!document.fullscreenEnabled) return;
+          k.toggleFull();
+          break;
+        case "close":
+          // 細節面板自己處理 Esc；沒開面板時才關時間軸
+          if (k.openId === null && k.showTimeline) setShowTimeline(false);
+          return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const open = agents.find((a) => a.id === openId) ?? null;
   const childrenOf = (id: string): AgentState[] => agents.filter((a) => a.parent === id);
@@ -181,20 +235,25 @@ export default function App() {
             <button className="tool" onClick={alerts.toggleSound} aria-pressed={alerts.soundOn} title="等你回覆時的提示音">
               {alerts.soundOn ? "🔊 聲音" : "🔇 靜音"}
             </button>
+            {line && (
+              <span className={`tool line-badge line-badge--${line.level}`} title={line.title}>
+                {line.text}
+              </span>
+            )}
           </div>
           <div className="toolgroup" role="group" aria-label="檢視">
-            <button className="tool" onClick={() => setShowTimeline((v) => !v)} aria-pressed={showTimeline} title="今日時間軸與 7 日統計">
+            <button className="tool" onClick={() => setShowTimeline((v) => !v)} aria-pressed={showTimeline} title={`今日時間軸與 7 日統計（${SHORTCUT_HINT.today}）`}>
               🕒 今日
             </button>
             <button
               className="tool"
-              onClick={() => window.open("/?mini", "aim-mini", "width=360,height=520")}
-              title="開一個沒有 3D 場景的小視窗，放在螢幕角落"
+              onClick={openMini}
+              title={`開一個沒有 3D 場景的小視窗，放在螢幕角落（${SHORTCUT_HINT.mini}）`}
             >
               🗗 迷你
             </button>
             {canFull && (
-              <button className="tool" onClick={toggleFull} aria-pressed={isFull} title={isFull ? "離開全螢幕（Esc）" : "全螢幕：連瀏覽器分頁列也藏起來"}>
+              <button className="tool" onClick={toggleFull} aria-pressed={isFull} title={isFull ? "離開全螢幕（Esc）" : `全螢幕：連瀏覽器分頁列也藏起來（${SHORTCUT_HINT.fullscreen}）`}>
                 {isFull ? "✕ 離開全螢幕" : "⛶ 全螢幕"}
               </button>
             )}

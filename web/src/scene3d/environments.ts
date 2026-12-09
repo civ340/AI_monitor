@@ -59,7 +59,7 @@ function scatter(r: () => number, n: number, reach = 30, kind: "tall" | "low" = 
     const blocked =
       kind === "tall"
         ? (Math.abs(x) < 13 && z > -13) || (Math.abs(x) < 24 && z > -6)
-        : (Math.abs(x) < 8 && z > -6) || z > 3;
+        : (x > -10.5 && x < 8 && z > -6) || z > 3;
     if (!blocked) out.push([x, z]);
   }
   return out;

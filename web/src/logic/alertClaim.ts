@@ -46,6 +46,8 @@ export type Channel = "sound" | "notify";
 export function alertKey(kind: Exclude<AlertKind, "budget">, agent: AgentState): string {
   if (kind === "reminder") return `reminder:${episodeKey(agent)}`;
   if (kind === "context") return `context:${agent.id}:${contextLevel(agent)}:${agent.stateSince ?? 0}`;
+  // 同一段 working 只算一件事：卡住→恢復→又卡住不重複提醒
+  if (kind === "stalled") return `stalled:${agent.id}:${agent.stateSince ?? 0}`;
   return `${kind}:${agent.id}:${waitSince(agent)}`;
 }
 

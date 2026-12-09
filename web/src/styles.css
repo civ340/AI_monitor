@@ -188,6 +188,15 @@ h1 {
   font-weight: 800;
   opacity: 0.65;
 }
+.appearance-title kbd {
+  margin-left: 4px;
+  padding: 0 5px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font: inherit;
+  font-size: 0.68rem;
+  opacity: 0.8;
+}
 .appearance-title + .appearance-grid {
   margin-bottom: 8px;
 }
@@ -939,6 +948,53 @@ h1 {
   font-variant-numeric: tabular-nums;
   color: var(--ink-soft);
 }
+.waitq li {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+}
+.waitq-item {
+  min-width: 0;
+}
+.waitq-open {
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+.waitq-act {
+  min-width: 28px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 2px solid var(--line);
+  background: var(--panel);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+.waitq-act:hover {
+  color: var(--ink);
+  border-color: var(--ink-soft);
+}
+.waitq-act:focus-visible {
+  outline: 3px solid #5aa9ff;
+  outline-offset: 2px;
+}
+.waitq-msg {
+  margin: 6px 2px 0;
+  font-size: 0.74rem;
+  color: var(--ink-soft);
+}
+.waitq-msg--err {
+  color: #c4361a;
+}
+:root[data-theme="night"] .waitq-msg--err {
+  color: #ff9a82;
+}
 /* 等超過門檻：紅框、粗字、輕微呼吸 */
 .waitq-item[data-long="1"] {
   border-color: #ff5a3c;
@@ -1212,6 +1268,41 @@ body:has(.mini) {
   background: var(--panel);
   border-top: 2px solid var(--line);
 }
+.dv-projects {
+  margin-top: 14px;
+}
+.dv-projects td:first-child {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dv-share {
+  display: inline-block;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 3px;
+  background: #4bb8a9;
+  vertical-align: middle;
+}
 .dv-table td small {
   color: var(--ink-soft);
+}
+
+/* LINE 額度：不是按鈕，只是狀態，跟在「提醒」那組裡 */
+.tool.line-badge {
+  cursor: default;
+  display: inline-flex;
+  align-items: center;
+}
+.tool.line-badge:hover {
+  background: transparent;
+}
+.line-badge--low {
+  color: #b7791f;
+  font-weight: 700;
+}
+.line-badge--out {
+  color: #b8453c;
+  font-weight: 700;
 }
