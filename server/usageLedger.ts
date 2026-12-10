@@ -26,7 +26,14 @@ import { localDateKey } from "./history.js";
  *   兩個 process 開同一個 session、或背景寫入順序顛倒，觀察值都可能忽高忽低。所以原生成本用「高水位」：
  *   成本基準＝看過的最高值，只算超過高水位的部分；值掉下來時成本增量記 0、token 照算（不當成重啟）。
  *   掉下來的值若一路不再回到高水位、且持續 NATIVE_REBASE_MS 以上（例如 resume 後的新 process），
- *   才以當下值為新高水位 —— 這段期間的花費會少算，但忽高忽低時絕不會重複算。
+ *   才以當下值為新高水位 —— 這段期間的花費會少算。
+ *   改基準時記住被放棄的舊高水位（Seen.hw）：原本較高的 process 之後又回報時，只算超過舊高水位的部分；
+ *   新 process 自己漲過舊高水位時，跨過的那一步同樣只算超過的部分（最多少算一步）。
+ * - 已知限制：寫入沒有 process 身分（狀態列輸入沒有可用的 process 識別），帳本只能用數值大小推測是誰寫的。
+ *   兩個 process 交替（含改基準後原本的 process 回來）不會重複算；但三個以上 process 輪流接手同一個 session、
+ *   或改基準後又收到晚到的舊寫入時，仍可能把 process 之間的差額算成花費（多算）。
+ *   兩個 process 持續交替時，數值較低的那個每次掉到高水位以下都不算、也一直等不到改基準，
+ *   所以它的成長會一直少算（大約只算到一半）—— 這是高水位設計本來就有的限制，寧可少算、不重複算。
  * - 用量口徑版本（AgentUsage.basis）改變（例如開始把 subagent 的用量算進來）：累計值會一次跳動，
  *   這次 token 與成本增量都記 0，以現值為新基準（跟成本來源切換同理，只是連 token 一起）。
  * - monitor 沒開的期間花掉的用量，會在下次觀察時整筆算在「下次觀察那天」。
@@ -69,6 +76,11 @@ type Seen = {
   b?: number;
   /** 原生成本低於高水位期間：[這段期間的最低值, 開始時間]；回到高水位或改基準後清掉 */
   low?: [number, number];
+  /**
+   * 改基準時被放棄的舊高水位（原生成本）。原本較高的 process 之後又回報時，值會一次跳回舊高水位以上：
+   * 只算超過它的部分，不把兩個 process 的差額當成花費。第一次越過後清掉。
+   */
+  hw?: number;
 };
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -141,6 +153,7 @@ export class UsageLedger {
             ...(s.native === true ? { native: true } : {}),
             ...(typeof s.b === "number" && Number.isInteger(s.b) && s.b > 1 ? { b: s.b } : {}),
             ...(s.native === true && isLow(s.low) ? { low: s.low } : {}),
+            ...(s.native === true && typeof s.hw === "number" && Number.isFinite(s.hw) && s.hw >= 0 ? { hw: s.hw } : {}),
           };
       }
       const cwds: Record<string, string> = {};
@@ -198,6 +211,7 @@ export class UsageLedger {
       const basisChanged = !!prev && (prev.b ?? 1) !== obs.basis;
       const reset = tokenReset || costReset || basisChanged;
       let low: [number, number] | undefined;
+      let hw: number | undefined;
       if (obs.cost !== null) {
         base[4] = obs.cost;
         hasCost = true;
@@ -206,6 +220,7 @@ export class UsageLedger {
         base[4] = prev.u[4]!;
         hasCost = prev.hasCost === true;
         native = prev.native === true;
+        hw = prev.hw;
       }
       if (prev && !reset) {
         for (let i = 0; i < 4; i++) delta[i] = obs.tok[i]! - prev.u[i]!;
@@ -213,16 +228,29 @@ export class UsageLedger {
           // 低於高水位：不算成本、保留高水位；持續夠久才改用較低值當新基準
           const cur = obs.cost!;
           low = prev.low && prev.low[0] <= cur ? prev.low : [cur, now];
-          if (now - low[1] >= NATIVE_REBASE_MS) low = undefined;
-          else base[4] = prev.u[4]!;
+          if (now - low[1] >= NATIVE_REBASE_MS) {
+            // 改基準：記住被放棄的高水位（取歷來較高者），原本的 process 回來時才不會把差額算成花費
+            low = undefined;
+            hw = Math.max(prev.u[4]!, prev.hw ?? 0);
+          } else {
+            base[4] = prev.u[4]!;
+            hw = prev.hw;
+          }
         } else if (obs.cost !== null && prev.hasCost === true && !srcChanged) {
           // 成本只在「前後都已知」時才有增量
-          delta[4] = obs.cost - prev.u[4]!;
+          if (bothNative && prev.hw !== undefined && obs.cost >= prev.hw) {
+            // 第一次越過舊高水位：只算超過舊高水位的部分
+            delta[4] = obs.cost - Math.max(prev.u[4]!, prev.hw);
+          } else {
+            delta[4] = obs.cost - prev.u[4]!;
+            if (bothNative) hw = prev.hw;
+          }
         }
       }
       const sameLow = (prev?.low?.[0] === low?.[0] && prev?.low?.[1] === low?.[1]);
-      if (!prev || prev.date !== date || prev.hasCost !== hasCost || (prev.native === true) !== native || !sameLow || basisChanged || prev.u.some((v, i) => v !== base[i])) {
-        this.data.seen[a.id] = { date, u: base, hasCost, ...(native ? { native: true } : {}), ...(low ? { low } : {}), ...(obs.basis > 1 ? { b: obs.basis } : {}) };
+      if (!native) hw = undefined;
+      if (!prev || prev.date !== date || prev.hasCost !== hasCost || (prev.native === true) !== native || !sameLow || prev.hw !== hw || basisChanged || prev.u.some((v, i) => v !== base[i])) {
+        this.data.seen[a.id] = { date, u: base, hasCost, ...(native ? { native: true } : {}), ...(low ? { low } : {}), ...(hw !== undefined ? { hw } : {}), ...(obs.basis > 1 ? { b: obs.basis } : {}) };
         changed = true;
       }
       if (delta.some((v) => v > 0)) {

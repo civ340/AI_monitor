@@ -1,4 +1,4 @@
-import { readdir, stat } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AgentUsage } from "@shared/types.js";
@@ -76,9 +76,11 @@ export function createUsageTracker(): UsageTracker {
   return { byId: new Map() };
 }
 
-export function applyUsageLine(t: UsageTracker, line: string): void {
+/** sidechain＝true：這行來自 subagent 的 transcript，不論行內有沒有 isSidechain，都不代表主 session 的 context */
+export function applyUsageLine(t: UsageTracker, line: string, sidechain = false): void {
   const parsed = parseAssistantUsage(line);
   if (!parsed) return;
+  if (sidechain) parsed.usage.sidechain = true;
   t.byId.set(parsed.id, parsed.usage);
   if (!parsed.usage.sidechain) t.last = parsed.usage;
 }
@@ -130,8 +132,53 @@ const SUBAGENT_FILE_RE = /^[A-Za-z0-9._-]{1,200}\.jsonl$/;
 export const SUB_QUIET_MS = 5 * 60_000;
 export const SUB_RECHECK_MS = 5 * 60_000;
 
+/**
+ * 增量讀取位置，加上已讀內容的指紋：開頭 SIG_BYTES 與 offset 前 SIG_BYTES。
+ * 只往後追加的檔案，已讀過的 bytes 不會變；指紋對不上就是整份被換掉（不論新檔大小）。
+ */
+type UsageReadState = ReadState & { head: Buffer; tail: Buffer; mtimeMs: number };
+const SIG_BYTES = 256;
+
+function createUsageReadState(): UsageReadState {
+  return { ...createReadState(), head: Buffer.alloc(0), tail: Buffer.alloc(0), mtimeMs: Number.NaN };
+}
+
+function clearReadState(rs: UsageReadState): void {
+  rs.offset = 0;
+  rs.carry = Buffer.alloc(0);
+  rs.head = Buffer.alloc(0);
+  rs.tail = Buffer.alloc(0);
+  rs.mtimeMs = Number.NaN;
+}
+
+/** 一段已讀內容：結束位置 end，以及 end 之前那幾個 bytes */
+type SigWindow = { end: number; bytes: Buffer };
+
+/** 檔案目前的開頭與每個 window，是否都跟讀的時候一樣 */
+async function windowsMatch(path: string, head: Buffer, windows: SigWindow[]): Promise<boolean> {
+  const handle = await open(path, "r");
+  try {
+    const checks: SigWindow[] = [{ end: head.length, bytes: head }, ...windows];
+    for (const w of checks) {
+      if (w.bytes.length === 0) continue;
+      const buf = Buffer.alloc(w.bytes.length);
+      const r = await handle.read(buf, 0, buf.length, w.end - buf.length);
+      if (r.bytesRead !== buf.length || !buf.equals(w.bytes)) return false;
+    }
+    return true;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** 檔案目前的開頭與 offset 前那段，是否跟讀的時候一樣 */
+async function sigMatches(path: string, rs: UsageReadState): Promise<boolean> {
+  if (rs.offset === 0) return true;
+  return windowsMatch(path, rs.head, [{ end: rs.offset, bytes: rs.tail }]);
+}
+
 type SubState = {
-  rs: ReadState;
+  rs: UsageReadState;
   /** 最後看到的 mtime（算活動時間用） */
   mtimeMs: number;
   /** 最後一次讀到新內容的時間 */
@@ -147,12 +194,15 @@ const yieldToEventLoop = (): Promise<void> => new Promise((r) => setImmediate(r)
 
 /**
  * 分段讀出 append-only 檔案上次之後新增的完整行，逐段交給 onLines，段與段之間讓出 event loop。
- * transcript 不會 rotate；檔案變小視為被取代，從頭重讀（呼叫端的 tracker 需自行重置）。
- * 重頭讀之前先呼叫 onReset 讓呼叫端清掉累計狀態。
+ * transcript 不會 rotate；檔案變小、或已讀部分的指紋對不上（換成一樣大或更大的另一份），
+ * 都視為被取代，從頭重讀。重頭讀之前先呼叫 onReset 讓呼叫端清掉累計狀態。
+ * 讀完再核對一次：讀之前的位置、每一段讀完的位置，各自前面那段 bytes 都要跟檔案現在一樣。
+ * 讀的途中被換掉時（即使新檔開頭相同），至少有一處對不上；這時讀到的內容新舊混雜，
+ * 同樣呼叫 onReset 並把位置歸零，由呼叫端決定要不要再讀一輪。
  */
 async function readChunked(
   path: string,
-  rs: ReadState,
+  rs: UsageReadState,
   onLines: (lines: string[]) => void,
   onReset: () => void,
 ): Promise<{ mtimeMs: number } | undefined> {
@@ -165,20 +215,35 @@ async function readChunked(
   } catch {
     return undefined;
   }
-  if (size < rs.offset) {
-    rs.offset = 0;
-    rs.carry = Buffer.alloc(0);
+  // 大小與 mtime 都跟上次讀完時一樣：沒有新內容，也不必開檔核對（掃描每幾秒一次，安靜的檔不該每次都開）
+  if (size === rs.offset && mtimeMs === rs.mtimeMs) return { mtimeMs };
+  if (size < rs.offset || !(await sigMatches(path, rs))) {
+    clearReadState(rs);
     onReset();
   }
+  const start = rs.offset;
+  const windows: SigWindow[] = start > 0 ? [{ end: start, bytes: rs.tail }] : [];
   while (rs.offset < size) {
     const end = Math.min(size, rs.offset + READ_CHUNK_BYTES);
     const buf = await readRange(path, rs.offset, end);
+    if (rs.head.length < SIG_BYTES && rs.offset === rs.head.length) {
+      rs.head = Buffer.concat([rs.head, buf.subarray(0, SIG_BYTES - rs.head.length)]);
+    }
+    const joined = Buffer.concat([rs.tail, buf]);
+    rs.tail = Buffer.from(joined.subarray(Math.max(0, joined.length - SIG_BYTES)));
     rs.offset = end;
+    windows.push({ end, bytes: rs.tail });
     const { lines, carry } = splitCompleteLines(rs.carry, buf);
     rs.carry = carry;
     onLines(lines);
     if (rs.offset < size) await yieldToEventLoop();
   }
+  if (rs.offset !== start && !(await windowsMatch(path, rs.head, windows))) {
+    clearReadState(rs);
+    onReset();
+    return { mtimeMs };
+  }
+  rs.mtimeMs = mtimeMs;
   return { mtimeMs };
 }
 
@@ -190,6 +255,8 @@ export type UsageReaderOptions = {
   background?: boolean;
   /** 背景首次讀取完成（usage 已可用）時呼叫，通常用來觸發一次重新掃描 */
   onPrimed?: () => void;
+  /** 時鐘（重建退避用），測試注入 */
+  now?: () => number;
 };
 
 type Entry = {
@@ -199,13 +266,20 @@ type Entry = {
   /** 背景模式：首次讀取已完成，usage 可對外 */
   primed: boolean;
   priming: boolean;
-  rs: ReadState;
+  rs: UsageReadState;
   tracker: UsageTracker;
   /** 串行化：scan 可能重疊，兩個讀取同時推進同一個 offset 會互相踩到 */
   chain: Promise<unknown>;
   mtimeMs?: number;
   /** 主 transcript 與 subagent transcript 裡最新的 mtime */
   activityMs?: number;
+  /** 上次完整讀完一輪的用量：讀到一半放棄或出錯時回傳它，絕不回傳讀一半的總量 */
+  lastGood?: AgentUsage;
+  /** 放棄或出錯後已清空、正在從頭重建：完整讀完一輪之前，tracker 都只有一部分 */
+  rebuilding?: boolean;
+  /** 連續放棄重建的次數，以及退避到期時間：期間內直接回傳 lastGood，不再整份重讀 */
+  rebuildFails?: number;
+  retryAt?: number;
 };
 
 /**
@@ -218,8 +292,15 @@ export type TranscriptUsage = { usage?: AgentUsage; mtimeMs?: number; activityMs
  * 每個 session 一份增量讀取狀態；用完（session 離場）要呼叫 forget 釋放。
  * root 可注入，方便測試。
  */
+/** 讀取途中又有檔案被取代時，最多重讀幾輪（每輪都從頭讀全部檔案） */
+const MAX_RESET_PASSES = 4;
+/** 放棄重建後的退避：第 n 次連續放棄等 REBUILD_BACKOFF_MS × 2^(n-1)，最多 REBUILD_BACKOFF_MAX_MS */
+export const REBUILD_BACKOFF_MS = 5_000;
+export const REBUILD_BACKOFF_MAX_MS = 5 * 60_000;
+
 export function createTranscriptUsageReader(root: string = PROJECTS_ROOT, opts: UsageReaderOptions = {}) {
   const entries = new Map<string, Entry>();
+  const now = opts.now ?? Date.now;
   /** 背景首次讀取一次只跑一個 session，避免同時 parse 多個大檔 */
   let primeChain: Promise<unknown> = Promise.resolve();
 
@@ -257,11 +338,23 @@ export function createTranscriptUsageReader(root: string = PROJECTS_ROOT, opts: 
       if (!SESSION_ID_RE.test(sessionId)) return {};
       let e = entries.get(sessionId);
       if (!e) {
-        e = { rs: createReadState(), subs: new Map(), tracker: createUsageTracker(), chain: Promise.resolve(), primed: !opts.background, priming: false };
+        e = { rs: createUsageReadState(), subs: new Map(), tracker: createUsageTracker(), chain: Promise.resolve(), primed: !opts.background, priming: false };
         entries.set(sessionId, e);
       }
       const entry = e;
       const run = async (): Promise<TranscriptUsage> => {
+        // 這次讀取是否清空過 tracker：清空後若沒讀完一整輪，tracker 只有一部分
+        let dirty = entry.rebuilding === true;
+        // 放棄重建後的退避期內：不再整份重讀（檔案一直被改寫時，每次掃描都重讀數十 MB 太貴）
+        if (entry.rebuilding && entry.retryAt !== undefined && now() < entry.retryAt) {
+          return { usage: entry.lastGood, mtimeMs: entry.mtimeMs, activityMs: entry.activityMs };
+        }
+        const giveUp = (): TranscriptUsage => {
+          entry.rebuilding = true;
+          entry.rebuildFails = (entry.rebuildFails ?? 0) + 1;
+          entry.retryAt = now() + Math.min(REBUILD_BACKOFF_MAX_MS, REBUILD_BACKOFF_MS * 2 ** (entry.rebuildFails - 1));
+          return { usage: entry.lastGood, mtimeMs: entry.mtimeMs, activityMs: entry.activityMs };
+        };
         try {
           if (!entry.path) entry.path = await locate(sessionId, cwd);
           if (!entry.path) return {};
@@ -269,16 +362,19 @@ export function createTranscriptUsageReader(root: string = PROJECTS_ROOT, opts: 
           const onLines = (lines: string[]): void => {
             for (const l of lines) applyUsageLine(entry.tracker, l);
           };
+          const onSubLines = (lines: string[]): void => {
+            for (const l of lines) applyUsageLine(entry.tracker, l, true);
+          };
           // 任何一個檔被取代（變小）就全部重讀：tracker 是共用的，沒辦法只扣掉那個檔的訊息
           let reset = false;
           const resetAll = (): void => {
             reset = true;
+            dirty = true;
             entry.tracker = createUsageTracker();
-            entry.rs.offset = 0;
-            entry.rs.carry = Buffer.alloc(0);
+            clearReadState(entry.rs);
             entry.subs.clear();
           };
-          for (let pass = 0; pass < 2; pass++) {
+          for (let pass = 0; pass < MAX_RESET_PASSES; pass++) {
             reset = false;
             await readChunked(path, entry.rs, onLines, resetAll);
             // subagent 的 transcript：Claude Code 寫在 <session>/subagents/ 底下，原生成本也包含它們
@@ -289,20 +385,25 @@ export function createTranscriptUsageReader(root: string = PROJECTS_ROOT, opts: 
             } catch {
               // 沒有 subagent
             }
-            const now = Date.now();
+            const nowMs = Date.now();
             for (const n of names) {
               let sub = entry.subs.get(n);
-              if (!sub) entry.subs.set(n, (sub = { rs: createReadState(), mtimeMs: 0, grewAt: now, checkedAt: Number.NEGATIVE_INFINITY }));
+              if (!sub) entry.subs.set(n, (sub = { rs: createUsageReadState(), mtimeMs: 0, grewAt: nowMs, checkedAt: Number.NEGATIVE_INFINITY }));
               // 做完的 subagent 不必每次掃描都 stat；偶爾看一下（萬一又被接著寫）
-              if (now - sub.grewAt >= SUB_QUIET_MS && now - sub.checkedAt < SUB_RECHECK_MS) continue;
+              if (nowMs - sub.grewAt >= SUB_QUIET_MS && nowMs - sub.checkedAt < SUB_RECHECK_MS) continue;
               const before = sub.rs.offset;
-              const st = await readChunked(join(subDir, n), sub.rs, onLines, resetAll);
+              const st = await readChunked(join(subDir, n), sub.rs, onSubLines, resetAll);
               if (reset) break;
-              sub.checkedAt = now;
+              sub.checkedAt = nowMs;
               if (st) sub.mtimeMs = st.mtimeMs;
-              if (sub.rs.offset !== before) sub.grewAt = now;
+              if (sub.rs.offset !== before) sub.grewAt = nowMs;
             }
             if (!reset) break;
+          }
+          if (reset) {
+            // 檔案還在被改寫：清乾淨等下次從頭讀，這次回傳上次完整的結果
+            resetAll();
+            return giveUp();
           }
           entry.mtimeMs = (await stat(path)).mtimeMs;
           let act = entry.mtimeMs;
@@ -310,8 +411,20 @@ export function createTranscriptUsageReader(root: string = PROJECTS_ROOT, opts: 
           entry.activityMs = act;
         } catch (err) {
           console.error("[claude-usage] 讀取 transcript 失敗:", err);
+          if (dirty) {
+            // 清空後沒讀完：tracker 只有一部分。整個清掉等下次從頭讀，這次回傳上次完整的結果
+            entry.tracker = createUsageTracker();
+            clearReadState(entry.rs);
+            entry.subs.clear();
+            return giveUp();
+          }
         }
-        return { usage: summarizeUsage(entry.tracker), mtimeMs: entry.mtimeMs, activityMs: entry.activityMs };
+        const usage = summarizeUsage(entry.tracker);
+        entry.lastGood = usage;
+        entry.rebuilding = false;
+        entry.rebuildFails = 0;
+        entry.retryAt = undefined;
+        return { usage, mtimeMs: entry.mtimeMs, activityMs: entry.activityMs };
       };
       if (!entry.primed) {
         // 背景首次讀取：先回不含 usage 的結果（只帶 mtime），讀完再通知呼叫端重新掃描

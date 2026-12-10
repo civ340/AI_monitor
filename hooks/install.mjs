@@ -246,8 +246,11 @@ export function serialize(settings, fmt) {
   return (fmt.bom ? "﻿" : "") + out;
 }
 
-/** 讀設定檔：不存在 → null；空檔（只有空白）→ {}；不是合法 JSON → 丟錯 */
-export function readSettings(file) {
+/**
+ * 讀設定檔：不存在 → null；空檔（只有空白）→ {}；不是合法 JSON → 丟錯
+ * checkHooks＝false：只檢查頂層是物件（給不碰 hooks 的呼叫端，例如 statusline 包裝）
+ */
+export function readSettings(file, { checkHooks = true } = {}) {
   if (!existsSync(file)) return { exists: false, raw: null, settings: {}, fmt: detectFormat("") };
   const raw = readFileSync(file);
   const text = raw.toString("utf8");
@@ -261,7 +264,8 @@ export function readSettings(file) {
       throw new Error(`設定檔不是合法 JSON：${file}（${e.message}）`);
     }
   }
-  assertShape(settings);
+  if (checkHooks) assertShape(settings);
+  else if (!isPlainObject(settings)) throw new Error("設定檔頂層不是 JSON 物件");
   return { exists: true, raw, settings, fmt: detectFormat(text) };
 }
 

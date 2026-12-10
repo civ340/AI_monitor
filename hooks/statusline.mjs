@@ -85,7 +85,8 @@ export function transform(settings, mode, scriptPath = defaultCostScriptPath()) 
 
 export function applyToFile({ mode, settingsPath, dryRun = false, scriptPath = defaultCostScriptPath(), now = new Date() }) {
   const target = resolveTarget(resolve(settingsPath));
-  const cur = readSettings(target);
+  // statusline 只動 statusLine：hooks 長什麼樣跟這裡無關，不因它的結構拒絕
+  const cur = readSettings(target, { checkHooks: false });
   const res = transform(cur.settings, mode, scriptPath);
   const changed = res.action === "wrap" || res.action === "unwrap";
   const out = { ...res, changed, wrote: false, backup: null, target };
@@ -111,6 +112,10 @@ function parseArgs(argv, env) {
     else if (a === "--settings") {
       settingsPath = argv[++i];
       if (!settingsPath || settingsPath.startsWith("--")) throw new Error("--settings 需要一個路徑");
+    } else if (a.startsWith("--settings=")) {
+      // 跟 hooks/install.mjs 一樣接受 --settings=<path>
+      settingsPath = a.slice("--settings=".length);
+      if (!settingsPath) throw new Error("--settings= 需要一個路徑");
     } else if ((a === "install" || a === "uninstall") && mode === null) mode = a;
     else throw new Error(`不認得的參數：${a}`);
   }

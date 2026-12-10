@@ -203,6 +203,59 @@ describe("UsageLedger 原生成本高水位", () => {
     expect(l.dailyUsage(D)!.costUsd).toBeCloseTo(0.6);
   });
 
+  it("改基準後原本較高的 process 又回來：只算超過舊高水位的部分，不把兩者差額算成花費", () => {
+    const l = run([
+      [0, 100, 40],
+      [1000, 110, 0.5],
+      [1000 + NATIVE_REBASE_MS, 120, 1],
+      [2000 + NATIVE_REBASE_MS, 130, 40.2],
+    ]);
+    // B 改基準後 0.5→1 不算（改基準那次只換基準）；A 回來只算 40→40.2
+    expect(l.dailyUsage(D)!.costUsd).toBeCloseTo(0.2);
+  });
+
+  it("改基準後新 process 自己慢慢漲過舊高水位：照常累計，跨過那一步最多少算一點", () => {
+    const l = run([
+      [0, 100, 5],
+      [1000, 110, 0.1],
+      [1000 + NATIVE_REBASE_MS, 120, 0.5],
+      [2000 + NATIVE_REBASE_MS, 130, 4.9],
+      [3000 + NATIVE_REBASE_MS, 140, 5.3],
+      [4000 + NATIVE_REBASE_MS, 150, 6],
+    ]);
+    // 0.5→4.9 算 4.4；跨過舊高水位 5 那步只算 5→5.3＝0.3（少算 0.1）；5.3→6 算 0.7
+    expect(l.dailyUsage(D)!.costUsd).toBeCloseTo(5.4);
+  });
+
+  it("改基準後原本的 process 回來、再收到它晚到的舊值：不把兩個 process 的差額算成花費", () => {
+    const R = NATIVE_REBASE_MS;
+    const l = run([
+      [0, 100, 40], // A
+      [1000, 101, 0], // B 接手
+      [1000 + R, 102, 1], // B 改基準（水位 [40]）
+      [2000 + R, 103, 2], // B +1
+      [3000 + R, 104, 41], // A 回來 +1（水位 40→41）
+      [3300 + R, 105, 40.5], // A 較舊的寫入晚到：不算
+      [4000 + R, 106, 2.1], // B：低於高水位 41，這段少算
+    ]);
+    // B 1→2 + A 40→41；B 2→2.1 低於高水位不算（少算 0.1），重點是 40.5 那筆沒有被算成 38.5
+    expect(l.dailyUsage(D)!.costUsd).toBeCloseTo(2);
+  });
+
+  it("舊高水位存進帳本檔：重新載入後原本的 process 回來也不重複算", async () => {
+    dir = await mkdtemp(join(tmpdir(), "aim-nc-"));
+    const f = join(dir, "u.json");
+    const l = new UsageLedger(f);
+    l.observe([ag(100, 40)], T);
+    l.observe([ag(110, 0.5)], T + 1000);
+    l.observe([ag(120, 1)], T + 1000 + NATIVE_REBASE_MS);
+    l.save(T + 1000 + NATIVE_REBASE_MS);
+    expect(JSON.parse(await readFile(f, "utf8")).seen.a.hw).toBe(40);
+    const l2 = new UsageLedger(f);
+    l2.observe([ag(130, 40.2)], T + 2000 + NATIVE_REBASE_MS);
+    expect(l2.dailyUsage(D)!.costUsd).toBeCloseTo(0.2);
+  });
+
   it("低點紀錄存進帳本檔，重新載入後計時不中斷", async () => {
     dir = await mkdtemp(join(tmpdir(), "aim-nc-"));
     const f = join(dir, "u.json");
@@ -215,6 +268,21 @@ describe("UsageLedger 原生成本高水位", () => {
     l2.observe([ag(100, 0.3)], T + 1000 + NATIVE_REBASE_MS);
     l2.observe([ag(100, 0.8)], T + 2000 + NATIVE_REBASE_MS);
     expect(l2.dailyUsage(D)!.costUsd).toBeCloseTo(0.5);
+  });
+});
+
+describe("statusline.mjs 參數", () => {
+  it("--settings=<path> 跟 --settings <path> 一樣可用；--settings= 沒給路徑會報錯", async () => {
+    const m = (await import(/* @vite-ignore */ slUrl.href)) as { main: (argv: string[], io: object) => number };
+    dir = await mkdtemp(join(tmpdir(), "aim-sl-"));
+    const f = join(dir, "settings.json");
+    await writeFile(f, JSON.stringify({ model: "opus", statusLine: { type: "command", command: "node x.js" } }));
+    const errs: string[] = [];
+    const io = { log: () => {}, error: (s: string) => errs.push(s), env: {} };
+    expect(m.main(["install", "--dry-run", `--settings=${f}`], io)).toBe(0);
+    expect(m.main(["install", "--dry-run", "--settings", f], io)).toBe(0);
+    expect(errs).toEqual([]);
+    expect(m.main(["install", "--dry-run", "--settings="], io)).toBe(2);
   });
 });
 
@@ -291,5 +359,24 @@ describe("statusline.mjs 包裝 statusLine.command", () => {
     expect(r.backup && existsSync(r.backup)).toBe(true);
     m.applyToFile({ mode: "uninstall", settingsPath: f, scriptPath: P });
     expect(JSON.parse(await readFile(f, "utf8"))).toEqual(base());
+  });
+
+  it("applyToFile：hooks 結構跟狀態列無關，格式不對也照樣包裝／還原", async () => {
+    const m = (await import(/* @vite-ignore */ slUrl.href)) as SlMod;
+    dir = await mkdtemp(join(tmpdir(), "aim-sl-"));
+    const f = join(dir, "settings.json");
+    const odd = { ...base(), hooks: { Stop: {} } };
+    await writeFile(f, JSON.stringify(odd, null, 2) + "\n");
+    expect(m.applyToFile({ mode: "install", settingsPath: f, scriptPath: P }).action).toBe("wrap");
+    m.applyToFile({ mode: "uninstall", settingsPath: f, scriptPath: P });
+    expect(JSON.parse(await readFile(f, "utf8"))).toEqual(odd);
+  });
+
+  it("applyToFile：頂層不是物件仍然拒絕", async () => {
+    const m = (await import(/* @vite-ignore */ slUrl.href)) as SlMod;
+    dir = await mkdtemp(join(tmpdir(), "aim-sl-"));
+    const f = join(dir, "settings.json");
+    await writeFile(f, "[1,2]\n");
+    expect(() => m.applyToFile({ mode: "install", settingsPath: f, scriptPath: P })).toThrow(/頂層/);
   });
 });
