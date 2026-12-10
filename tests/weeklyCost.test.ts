@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { DaySummary, TodaySummary } from "@shared/types";
-import { fmtChange, weeklyCost } from "../web/src/logic/weekly";
+import { fmtChange, inProgressDay, weeklyCost } from "../web/src/logic/weekly";
 import { buildReport } from "../web/src/logic/report";
 
 // Golden rows: pasted unchanged from specs/SPEC-weekly-cost-report.golden.json (hm spec_machine export-golden).
@@ -117,5 +117,50 @@ describe("weekly formatting and hardening", () => {
     const bad = { ...day("2026-12-07", 1), date: "not-a-date" };
     const weeks = weeklyCost([bad, day("2026-12-08", 2)], null);
     expect(weeks.map((w) => [w.weekStart, w.days, w.costUsd])).toEqual([["2026-12-07", 1, 2]]);
+  });
+});
+
+// Ship-review follow-ups: float noise and the in-progress day.
+describe("weekly change edge cases", () => {
+  it("float noise between equal weeks is not shown as an increase or a drop", () => {
+    // prev avg = (0.1 + 0.2) / 1 = 0.30000000000000004; current avg = 0.3
+    const weeks = weeklyCost([day("2026-12-06", 0.1 + 0.2), day("2026-12-07", 0.3)], null);
+    expect(weeks[1]!.change).toEqual({ perDayUsd: 0, pct: 0 });
+    expect(fmtChange(weeks[1]!.change)).toBe("±$0.00/天（±0%）");
+  });
+
+  it("percent agrees with the cent-rounded dollar change", () => {
+    // prev avg 0.01/day, current 0.014/day: dollar change rounds to 0, so percent must be 0 too
+    const weeks = weeklyCost([day("2026-12-06", 0.01), day("2026-12-07", 0.014)], null);
+    expect(weeks[1]!.change).toEqual({ perDayUsd: 0, pct: 0 });
+  });
+
+  it("today (still in progress) is left out of the week-over-week comparison", () => {
+    const prev = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06"].map((d) => day(d, 10));
+    // Monday morning: only today in the current week
+    const mon = weeklyCost([...prev, day("2026-12-07", 0.8)], null, "2026-12-07");
+    expect(mon[1]!.change).toBeNull();
+    expect(mon[1]!.costUsd).toBe(0.8);
+    // Wednesday: Mon+Tue complete (avg 12), today excluded
+    const wed = weeklyCost([...prev, day("2026-12-07", 12), day("2026-12-08", 12), day("2026-12-09", 1)], null, "2026-12-09");
+    expect(wed[1]!.change).toEqual({ perDayUsd: 2, pct: 20 });
+    expect(wed[1]!.costUsd).toBe(25);
+  });
+});
+
+// Second ship review: symmetric rounding and a stale fetch after midnight.
+describe("weekly rounding symmetry and in-progress day", () => {
+  it("a half-cent drop rounds away from zero, same as a half-cent rise", () => {
+    const drop = weeklyCost([day("2026-12-06", 0.005), day("2026-12-07", 0)], null);
+    expect(drop[1]!.change).toEqual({ perDayUsd: -0.01, pct: -100 });
+    const rise = weeklyCost([day("2026-12-06", 0), day("2026-12-07", 0.005)], null);
+    expect(rise[1]!.change).toEqual({ perDayUsd: 0.01, pct: null });
+  });
+
+  it("inProgressDay: today when the data has it, else the newest day of a stale fetch", () => {
+    const data = [day("2026-12-08", 1), day("2026-12-09", 2)];
+    expect(inProgressDay(data, "2026-12-09")).toBe("2026-12-09");
+    expect(inProgressDay(data, "2026-12-10")).toBe("2026-12-09");
+    expect(inProgressDay([], "2026-12-10")).toBe("2026-12-10");
   });
 });

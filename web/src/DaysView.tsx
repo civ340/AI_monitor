@@ -4,8 +4,9 @@ import { usePolled } from "./usePolled";
 import { barGeom, daysTotals, fmtHours, niceMaxHours, shortDate, showAxisLabel, weekdayLabel } from "./logic/days";
 import { fmtTokens, fmtUsd } from "./logic/format";
 import { projectRows, projectTotals } from "./logic/projects";
-import { fmtChange, levelLabel, weekLabel, weeklyCost } from "./logic/weekly";
+import { fmtChange, inProgressDay, levelLabel, weekLabel, weeklyCost } from "./logic/weekly";
 import { DAILY_BUDGET } from "./budget";
+import { localDateKey } from "./logic/budget";
 
 type Props = {
   days: 7 | 30;
@@ -124,7 +125,10 @@ export default function DaysView({ days, onData }: Props) {
 
 /** 每週（週一～週日）成本：只在 30 天分頁顯示，新的週在上 */
 function WeeklyTable({ data }: { data: DaySummary[] }) {
-  const weeks = useMemo(() => [...weeklyCost(data, DAILY_BUDGET)].reverse(), [data]);
+  // 傳進行中的那天進去：比上週時排除還沒過完的一天。過了午夜但 data 還是舊的，進行中的是 data 最後一天。
+  // today 放進依賴，跨過午夜（即使輪詢失敗、data 沒變）也會重算
+  const today = inProgressDay(data, localDateKey(new Date()));
+  const weeks = useMemo(() => [...weeklyCost(data, DAILY_BUDGET, today)].reverse(), [data, today]);
   if (weeks.length === 0) return null;
   return (
     <div className="dv-tablewrap dv-weekly">
@@ -134,7 +138,7 @@ function WeeklyTable({ data }: { data: DaySummary[] }) {
             <th>週</th>
             <th>成本</th>
             <th title="只算有花費的日子">每日平均</th>
-            <th title="以每天平均比較，進行中的本週也公平">比上週</th>
+            <th title="以每天平均比較（不算還沒過完的今天），進行中的本週也公平">比上週</th>
             {DAILY_BUDGET !== null && <th>預算</th>}
           </tr>
         </thead>

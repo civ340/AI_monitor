@@ -42,17 +42,36 @@ export function mondayOf(date: string): string {
   return isoDate(ms - offset * DAY_MS);
 }
 
-/** 逐日資料（舊→新）→ 週列（舊→新） */
-export function weeklyCost(days: readonly DaySummary[], dailyBudget: number | null): WeekRow[] {
-  const groups = new Map<string, { days: number; cost: number; active: number }>();
+/** 四捨五入到整數，.5 一律往遠離 0 的方向進位（Math.round 對負數的 .5 會往 0 靠）；不回傳 -0 */
+function roundHalfAway(x: number): number {
+  return Math.sign(x) * Math.round(Math.abs(x)) || 0;
+}
+
+/**
+ * 「進行中的那一天」：資料裡有今天就是今天；過了午夜但資料還是午夜前抓的（輪詢失敗或還沒輪到），
+ * 資料最後一天才是還沒過完的那天。資料由 server 依日期由舊到新、連續到 server 的今天。
+ */
+export function inProgressDay(days: readonly DaySummary[], todayKey: string): string {
+  const last = days.at(-1)?.date;
+  return last !== undefined && last < todayKey ? last : todayKey;
+}
+
+/**
+ * 逐日資料（舊→新）→ 週列（舊→新）。
+ * today（本地 YYYY-MM-DD）有給時，「比上週」不算今天：今天還沒過完，算進去會讓本週平均看起來大跌；
+ * 本週只有今天時無從比較（change＝null）。週合計、平均、預算仍包含今天。
+ */
+export function weeklyCost(days: readonly DaySummary[], dailyBudget: number | null, today?: string): WeekRow[] {
+  const groups = new Map<string, { days: number; cost: number; active: number; todayCost: number | null }>();
   for (const d of days) {
     // 壞掉的日期字串會讓 toISOString 丟例外、整個畫面掛掉：直接略過
     if (!/^\d{4}-\d{2}-\d{2}$/.test(d.date) || Number.isNaN(utcMs(d.date))) continue;
     const key = mondayOf(d.date);
     const cost = Number.isFinite(d.usage.costUsd) ? d.usage.costUsd : 0;
-    const g = groups.get(key) ?? { days: 0, cost: 0, active: 0 };
+    const g = groups.get(key) ?? { days: 0, cost: 0, active: 0, todayCost: null };
     g.days += 1;
     g.cost += cost;
+    if (d.date === today) g.todayCost = cost;
     if (cost > 0) g.active += 1;
     groups.set(key, g);
   }
@@ -62,10 +81,17 @@ export function weeklyCost(days: readonly DaySummary[], dailyBudget: number | nu
   for (const weekStart of [...groups.keys()].sort()) {
     const g = groups.get(weekStart)!;
     const avg = g.cost / g.days;
+    // 比較用的平均：排除進行中的今天
+    const doneDays = g.todayCost === null ? g.days : g.days - 1;
+    const cmpAvg = doneDays > 0 ? (g.cost - (g.todayCost ?? 0)) / doneDays : null;
     let change: WeekRow["change"] = null;
-    if (prevAvg !== null) {
-      const perDayUsd = avg - prevAvg;
-      change = { perDayUsd, pct: prevAvg > 0 ? Math.round((perDayUsd / prevAvg) * 100) : null };
+    if (prevAvg !== null && cmpAvg !== null) {
+      const raw = cmpAvg - prevAvg;
+      // 取到分：浮點誤差不該顯示成增加或減少；正負對稱地四捨五入（-0.005 與 +0.005 都進位到一分）
+      const perDayUsd = roundHalfAway(raw * 100) / 100;
+      // 金額取整後是 0，百分比也是 0（不然會出現「±$0.00/天（+40%）」這種對不上的組合）
+      const pct = prevAvg > 0 ? (perDayUsd === 0 ? 0 : roundHalfAway((raw / prevAvg) * 100)) : null;
+      change = { perDayUsd, pct };
     }
     const budgetUsd = dailyBudget === null ? null : dailyBudget * g.days;
     rows.push({

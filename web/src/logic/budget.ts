@@ -44,9 +44,10 @@ export function parseBudgetAlert(raw: string | null): BudgetAlertRecord | null {
 
 /**
  * 超標、今天還沒通知過、且成本跟上次通知時不同才該通知。
- * costUsd 是 store 內 session 的累計值：跨午夜後數字完全沒變＝沒有新花費，不該再響；
- * 但它也會因 session 離開而變小，所以不能只看「比上次高」—— 前一天的大 session 走了、
- * 今天新 session 超標時數字會比上次低，照樣要通知。
+ * costUsd 是 todayUsage() 的今日成本：後端帶的是帳本的 usageToday（每天從 0 起算），
+ * 所以實務上「今天還沒通知過」就足以判斷。「成本跟上次不同」是給舊版後端的保險：
+ * 那時 todayUsage 退回 store 內 session 的累計值，跨午夜後數字完全沒變＝沒有新花費，不該再響；
+ * 累計值也會因 session 離開而變小，所以不能只看「比上次高」。
  */
 export function shouldAlertBudget(
   costUsd: number | undefined,

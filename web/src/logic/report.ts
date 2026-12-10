@@ -94,9 +94,9 @@ export function buildReport({ summary, budget = null, days }: ReportInput): stri
 
   // 每週成本：只在 7 天以上（30 天分頁匯出）時附上；7 天最多跨兩週，意義不大
   if (days && days.length > 7) {
-    const weeks = weeklyCost(days, typeof budget === "number" && budget > 0 ? budget : null);
+    const weeks = weeklyCost(days, typeof budget === "number" && budget > 0 ? budget : null, date);
     L.push("## 每週成本", "");
-    L.push("| 週 | 成本 | 每個有花費日平均 | 比上週（每天平均） | 預算 |", "| --- | --- | --- | --- | --- |");
+    L.push("| 週 | 成本 | 每個有花費日平均 | 比上週（每天平均，不含今天） | 預算 |", "| --- | --- | --- | --- | --- |");
     for (const w of [...weeks].reverse()) {
       const budgetCell = w.budgetUsd === null ? "—" : `${fmtUsd(w.budgetUsd)}（${levelLabel(w.level)}）`;
       L.push(`| ${weekLabel(w)} | ${fmtUsd(w.costUsd)} | ${fmtUsd(w.avgPerActiveDay ?? undefined)} | ${fmtChange(w.change)} | ${budgetCell} |`);

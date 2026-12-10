@@ -99,4 +99,5 @@ none
 - **Export weekly section only when > 7 days** are passed (i.e. from the 30-day tab). Undo cost: low.
 - **On-screen table verified manually**, not as a judgment AC: the harness has no UI rubric. Undo cost: none.
 - **Weekday from the date string** (UTC parse of YYYY-MM-DD), so local timezone/DST cannot mis-assign a day. Undo cost: low.
+- **Amendment 2026-12-09 (ship review):** `weeklyCost(days, budget, today?)` — when `today` is given, the in-progress day is left out of the week-over-week comparison (a week containing only today has `change: null`); totals, averages and budget still include today. `perDayUsd` is rounded to cents so float noise is not shown as a change, and `pct` is 0 whenever the rounded `perDayUsd` is 0. The exported report's column header says today is excluded. Golden rows are unchanged (they pass no `today`). Undo cost: low.
 - **Golden rows hand-computed** from calendar facts (2026-11-30 and 2026-12-07 are Mondays, 2026-12-27 is a Sunday; verified with `Date.getUTCDay`). Undo cost: none.
